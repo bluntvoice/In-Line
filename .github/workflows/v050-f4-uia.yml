@@ -18,13 +18,78 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: fixed-uninstall
-            mode: r2-date-input
+          - label: timeline-100
+            mode: r2-timeline
+            scale: '100'
             trace: '0'
             extended: '0'
-            run: '46339658265'
-            commit: 63c30b1259804988551b78faa9fe5b0f38222fd6
-            branch: diagnostics/v050-f4-r2-w02-fix
+            approval: '0'
+            run: '46341576057'
+            commit: 42271c6f89cb00f6e5d043d2ba7ad5d3105bd2cc
+            branch: diagnostics/v050-f4-r2-w03-combined
+          - label: parent-100
+            mode: r2-parent
+            scale: '100'
+            trace: '0'
+            extended: '0'
+            approval: '0'
+            run: '46341576057'
+            commit: 42271c6f89cb00f6e5d043d2ba7ad5d3105bd2cc
+            branch: diagnostics/v050-f4-r2-w03-combined
+          - label: date-100
+            mode: r2-date-input
+            scale: '100'
+            trace: '0'
+            extended: '1'
+            approval: '0'
+            run: '46341576057'
+            commit: 42271c6f89cb00f6e5d043d2ba7ad5d3105bd2cc
+            branch: diagnostics/v050-f4-r2-w03-combined
+          - label: timeline-125
+            mode: r2-timeline
+            scale: '125'
+            trace: '0'
+            extended: '0'
+            approval: '0'
+            run: '46341576057'
+            commit: 42271c6f89cb00f6e5d043d2ba7ad5d3105bd2cc
+            branch: diagnostics/v050-f4-r2-w03-combined
+          - label: parent-125
+            mode: r2-parent
+            scale: '125'
+            trace: '0'
+            extended: '0'
+            approval: '0'
+            run: '46341576057'
+            commit: 42271c6f89cb00f6e5d043d2ba7ad5d3105bd2cc
+            branch: diagnostics/v050-f4-r2-w03-combined
+          - label: date-125
+            mode: r2-date-input
+            scale: '125'
+            trace: '0'
+            extended: '0'
+            approval: '0'
+            run: '46341576057'
+            commit: 42271c6f89cb00f6e5d043d2ba7ad5d3105bd2cc
+            branch: diagnostics/v050-f4-r2-w03-combined
+          - label: restore-100
+            mode: restore
+            scale: '100'
+            trace: '0'
+            extended: '0'
+            approval: '0'
+            run: '46341576057'
+            commit: 42271c6f89cb00f6e5d043d2ba7ad5d3105bd2cc
+            branch: diagnostics/v050-f4-r2-w03-combined
+          - label: approval-100
+            mode: approval
+            scale: '100'
+            trace: '0'
+            extended: '0'
+            approval: '1'
+            run: '46341576057'
+            commit: 42271c6f89cb00f6e5d043d2ba7ad5d3105bd2cc
+            branch: diagnostics/v050-f4-r2-w03-combined
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -46,6 +111,8 @@ jobs:
           F4_R1_MODE: ${{ matrix.mode }}
           F4_R2_TRACE: ${{ matrix.trace }}
           F4_R2_EXTENDED: ${{ matrix.extended }}
+          F4_APPROVAL_ONLY: ${{ matrix.approval }}
+          F4_R2_SCALE: ${{ matrix.scale }}
         run: ./scripts/f4-r2-hosted-installer.ps1 -BuildRun $env:R2_RUN -Commit $env:R2_PRODUCT_SHA -BuildBranch $env:R2_PRODUCT_BRANCH -OutputDirectory "release/f4-r2-${env:R2_LABEL}"
       - uses: actions/upload-artifact@v7
         if: always()

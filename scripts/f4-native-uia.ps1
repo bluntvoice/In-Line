@@ -361,22 +361,35 @@ try {
     . (Join-Path $PSScriptRoot 'f4-r1-uia-support.ps1')
     . (Join-Path $PSScriptRoot 'f4-r1-uia-cases.ps1')
     . (Join-Path $PSScriptRoot 'f4-r2-uia.ps1')
-    switch($env:F4_R1_MODE){
-      'r2-date-direct' {R2-StatsNative}
-      'r2-date-input' {R2-StatsNative}
-      'r2-timeline' {R2-TimelineScope}
-      'r2-parent' {R1-Business}
-      'timeline' {R1-Timeline}
-      'statistics' {R1-Stats}
-      'statistics-state' {R1-StatsState}
-      'business' {R1-Business}
-      'business-tail' {R1-Business}
-      'business-last' {R1-Business}
-      'dpi125' {R1-Dpi 125}
-      'dpi200' {R1-Dpi 200}
-      'dpi125-extended' {R1-DpiExtended}
-      'restore' {}
-      default {throw 'Unknown F4-R1 scenario'}
+    $r2Scale=$env:F4_R2_SCALE -eq '125'
+    try{
+      if($r2Scale){
+        $scaled=Set-HostedDisplayScale 125
+        [void][InlineUiWindow]::ShowWindow($window,3)
+        if($scaled -ne 120){throw 'Actual candidate window missed native 125%'}
+        Screen 'r2-native-scale-125'
+      }
+      switch($env:F4_R1_MODE){
+        'r2-date-direct' {R2-StatsNative}
+        'r2-date-input' {R2-StatsNative}
+        'r2-timeline' {R2-TimelineScope}
+        'r2-parent' {R1-Business}
+        'timeline' {R1-Timeline}
+        'statistics' {R1-Stats}
+        'statistics-state' {R1-StatsState}
+        'business' {R1-Business}
+        'business-tail' {R1-Business}
+        'business-last' {R1-Business}
+        'dpi125' {R1-Dpi 125}
+        'dpi200' {R1-Dpi 200}
+        'dpi125-extended' {R1-DpiExtended}
+        'restore' {}
+        default {throw 'Unknown F4-R1 scenario'}
+      }
+    }finally{
+      if($r2Scale -and [InlineUiWindow]::GetDpiForWindow($window) -ne 96){
+        if((Set-HostedDisplayScale 100) -ne 96){throw 'Could not restore native scale after the test'}
+      }
     }
   }
   if(!$env:F4_R1_MODE -or $env:F4_R1_MODE -eq 'restore'){
