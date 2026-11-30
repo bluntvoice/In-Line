@@ -116,11 +116,12 @@ export function nextStatisticsLocalDay(now = new Date()) {
   return addDays(now, 1);
 }
 export function statisticsDisplayTrend(
-  trend: StatisticsTrendPoint[],
+  trend: StatisticsTrendPoint[] | undefined,
   granularity: "day" | "week",
   range: { start: string; end: string },
   preset: StatisticsPreset
 ) {
+  if (trend === undefined) return [];
   if (granularity !== "day") return trend;
   const start = parseDateInput(range.start);
   const rangeEnd = parseDateInput(range.end);

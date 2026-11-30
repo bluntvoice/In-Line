@@ -84,7 +84,7 @@ export default function StatisticsPanel({onOpenTask,notify,refreshKey=0,weekStar
   const comparisonData=summary&&"comparisonData" in summary?summary.comparisonData:null;
   const queryError=summary&&"error" in summary?summary.error:"";
   const loading=!query.validation&&!summary;
-  const displayTrend=useMemo(()=>statisticsDisplayTrend(data?.trend??[],data?.trendGranularity??"day",range,preset).map(point=>({...point,processed:point.processed??0,completed:point.completed??0,label:statisticsTrendLabel(point.periodStart,data?.trendGranularity??"day",range)})),[data?.trend,data?.trendGranularity,range.start,range.end,preset]);
+  const displayTrend=useMemo(()=>statisticsDisplayTrend(data?.trend,data?.trendGranularity??"day",range,preset).map(point=>({...point,processed:point.processed??0,completed:point.completed??0,label:statisticsTrendLabel(point.periodStart,data?.trendGranularity??"day",range)})),[data?.trend,data?.trendGranularity,range.start,range.end,preset]);
   const visibleChartIds=chartOrder.filter(id=>!hiddenCharts.includes(id));
   useLayoutEffect(()=>{
     activeQuery.current=query;

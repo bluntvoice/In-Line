@@ -2,6 +2,14 @@ import {describe,expect,it} from "vitest";
 import {statisticsDisplayTrend,statisticsTrendLabel,statisticsTrendRange} from "./statistics-range";
 
 describe("trend drill-down ranges",()=>{
+  it("does not fill day buckets before the active query has data", () => {
+    const unfinishedRange = {start:"0002-11-25", end:"2026-11-30"};
+    expect(statisticsDisplayTrend(undefined,"day",unfinishedRange,"custom")).toEqual([]);
+    expect(statisticsDisplayTrend([],"day",{start:"2026-11-25",end:"2026-11-26"},"custom")).toEqual([
+      {periodStart:"2026-11-25",handledTasks:0},
+      {periodStart:"2026-11-26",handledTasks:0}
+    ]);
+  });
   it("labels quarterly weekly totals with their whole date range",()=>{
     const range={start:"2026-07-01",end:"2026-09-30"};
     expect(statisticsTrendLabel("2026-07-13","week",range)).toEqual({primary:"07-13",secondary:"至 07-19",title:"2026-07-13 至 2026-07-19"});
