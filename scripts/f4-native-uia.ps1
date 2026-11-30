@@ -177,7 +177,7 @@ function Screen-PhysicalFrame([string]$label){
   }finally{[void][InlineUiWindow]::SetThreadDpiAwarenessContext($previous)}
 }
 function Screen([string]$label){
-  if($env:F4_R1_MODE -in 'dpi125-extended','r2-timeline','r2-parent' -and [InlineUiWindow]::GetDpiForWindow($window) -eq 120){
+  if(($env:F4_R2_SCALE -eq '125' -or $env:F4_R1_MODE -eq 'dpi125-extended') -and [InlineUiWindow]::GetDpiForWindow($window) -eq 120){
     [void][InlineUiWindow]::SetForegroundWindow($window)
     [uint32]$owner=0
     [void][InlineUiWindow]::GetWindowThreadProcessId([InlineUiWindow]::GetForegroundWindow(),[ref]$owner)
@@ -256,7 +256,7 @@ function Invoke-Approval([string]$mode){
   $env:F4_GUI_CLIENT=$localClient
   $env:F4_GUI_TOKEN=$localToken
   try{
-    & node (Join-Path $PSScriptRoot 'f4-uia-approval.mjs') $mode $Exe $db $lab | ForEach-Object {Write-Host $_}
+    & node (Join-Path $PSScriptRoot 'f4-uia-approval.mjs') $mode $Exe $db $lab $env:R2_PRODUCT_SHA | ForEach-Object {Write-Host $_}
     if($LASTEXITCODE){throw "Synthetic endpoint assertion failed at $mode"}
   }finally{Remove-Item Env:F4_GUI_CLIENT,Env:F4_GUI_TOKEN -ErrorAction SilentlyContinue}
 }
@@ -298,7 +298,25 @@ function Set-HostedDisplayScale([int]$scale){
   $end=[DateTime]::UtcNow.AddSeconds(8)
   while([InlineUiWindow]::GetDpiForWindow($window) -ne $expected -and [DateTime]::UtcNow -lt $end){Start-Sleep -Milliseconds 220}
   if([InlineUiWindow]::GetDpiForWindow($window) -ne $expected){throw "Native HWND did not receive $expected DPI after the Windows setting"}
-  [void][InlineUiWindow]::SetForegroundWindow($window)
+  if($env:F4_R2_SCALE -eq '125'){
+    # Close only the Settings window that supplied the verified Scale control.
+    if([InlineUiWindow]::GetForegroundWindow() -eq $active){
+      $close=$null
+      if(!$settingsRoot.TryGetCurrentPattern([Windows.Automation.WindowPattern]::Pattern,[ref]$close)){
+        throw 'Verified Display Settings window could not be closed'
+      }
+      $close.Close()
+    }
+    $focusDeadline=[datetime]::UtcNow.AddSeconds(6)
+    do {
+      [void][InlineUiWindow]::SetForegroundWindow($window)
+      if([InlineUiWindow]::GetForegroundWindow() -eq $window){break}
+      Start-Sleep -Milliseconds 120
+    }while([datetime]::UtcNow -lt $focusDeadline)
+    if([InlineUiWindow]::GetForegroundWindow() -ne $window){throw 'Product window did not return to foreground after Display Settings'}
+  }else{
+    [void][InlineUiWindow]::SetForegroundWindow($window)
+  }
   $expected
 }
 try {

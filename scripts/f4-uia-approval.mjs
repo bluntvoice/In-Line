@@ -4,7 +4,7 @@ import {createInterface} from "node:readline";
 import {promisify} from "node:util";
 import {readFile,writeFile} from "node:fs/promises";
 import {join,dirname} from "node:path";
-const [mode,exe,db,root]=process.argv.slice(2);
+const [mode,exe,db,root,expectedCommit]=process.argv.slice(2);
 const id=process.env.F4_GUI_CLIENT;
 const token=process.env.F4_GUI_TOKEN;
 delete process.env.F4_GUI_CLIENT;
@@ -42,7 +42,8 @@ try {
   const signal=async()=>sql("select commit_sequence from mcp_data_basis where singleton=1");
   const caps=await call("get_capabilities");
   assert.equal(caps.schemaVersion,15);assert.equal(caps.mcpVersion,1);assert.equal(caps.tools.length,16);assert.equal(caps.permissions.fullRead,false);
-  assert.equal(caps.commit,"e276844fc08b3a308c14938f0c6cc232926bfa3c");
+  assert.match(expectedCommit,/^[a-f0-9]{40}$/);
+  assert.equal(caps.commit,expectedCommit);
   if(mode==="seed"){
     for(const label of ["A","B"]){
       await call("mutate_task",{...common,idempotencyKey:"f4-seed-"+label,action:"create",task:{title:"F4 approval "+label,departments:["F4 approval"],contacts:["Fixture"],taskType:"F4 approval",details:"",internalNotes:""}});

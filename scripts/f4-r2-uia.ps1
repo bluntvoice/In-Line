@@ -161,6 +161,20 @@ function R2-ParentRestart {
     Start-Sleep -Milliseconds 180
   }while([datetime]::UtcNow -lt $end -and !$process.HasExited)
   if($window -eq [IntPtr]::Zero -or $process.SessionId -ne $pidSession){throw 'Reopened window was not admitted'}
+  if($env:F4_R2_SCALE -eq '125'){
+    $originalFrame=[InlineUiWindow+Frame]::new()
+    if([InlineUiWindow]::DwmGetWindowAttribute($window,9,[ref]$originalFrame,16) -ne 0){throw 'Cannot measure the restarted native window'}
+    $originalFrame | ConvertTo-Json | Set-Content -LiteralPath "$Output/r2-parent-restart-original-frame.json" -Encoding utf8
+    [void][InlineUiWindow]::ShowWindow($window,3)
+    $root=[Windows.Automation.AutomationElement]::FromHandle($window)
+    $until=[datetime]::UtcNow.AddSeconds(6)
+    do {
+      $pattern=$null
+      if($root.TryGetCurrentPattern([Windows.Automation.WindowPattern]::Pattern,[ref]$pattern) -and
+         $pattern.Current.WindowVisualState -eq [Windows.Automation.WindowVisualState]::Maximized){break}
+      Start-Sleep -Milliseconds 120
+    }while([datetime]::UtcNow -lt $until)
+  }
   R1-Open '待办队列' 'F4 R1 child'
   [void](Get-Control '^设置所属任务$' 'ComboBox')
   [void](Get-Control '^child attribute$' 'Text')
