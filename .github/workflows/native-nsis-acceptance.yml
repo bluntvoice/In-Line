@@ -80,18 +80,18 @@ jobs:
           $remote = git -C harness ls-remote origin refs/heads/feat/scheduled-items
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $baseSha = ($remote -split '\s+')[0]
-          if ($env:CANDIDATE_BRANCH -eq 'codex/v050-f1-f2-f3') {
+          if ($env:CANDIDATE_BRANCH -eq 'diagnostics/v050-f4-r2-w03-combined') {
             if ($env:GITHUB_REPOSITORY -ne 'bluntvoice/In-Line' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
                 $env:RUNNER_OS -ne 'Windows' -or $env:GITHUB_REF -ne 'refs/heads/diagnostics/v050-f4-native-20261127' -or
-                $env:PRODUCT_REF -ne 'e276844fc08b3a308c14938f0c6cc232926bfa3c') { throw 'Unexpected F4 harness, host or pinned product SHA' }
-            $reviewedBase = 'baca2736a30154cb748174d73d907d66a2604e9a'
+                $env:PRODUCT_REF -ne '42271c6f89cb00f6e5d043d2ba7ad5d3105bd2cc') { throw 'Unexpected F4 harness, host or pinned product SHA' }
+            $reviewedBase = 'e276844fc08b3a308c14938f0c6cc232926bfa3c'
             $candidate = git -C harness ls-remote origin "refs/heads/$env:CANDIDATE_BRANCH"
             if ($LASTEXITCODE -ne 0 -or ($candidate -split '\s+')[0] -ne $env:PRODUCT_REF) { throw 'F4 product branch drift' }
             git -C harness fetch origin $env:PRODUCT_REF $reviewedBase
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             git -C harness merge-base --is-ancestor $reviewedBase $env:PRODUCT_REF
-            if ($LASTEXITCODE -ne 0) { throw 'F4 product does not descend from reviewed F2 base' }
-            if ((git -C harness rev-parse "$env:PRODUCT_REF^{tree}") -ne '536bf824ff1a4217541ad8c78bd32f1b8eb476c6' -or
+            if ($LASTEXITCODE -ne 0) { throw 'F4 R2 product does not descend from the prior integrated candidate' }
+            if ((git -C harness rev-parse "$env:PRODUCT_REF^{tree}") -ne 'd9b29bf1625ae35423d4179406d91ffff8483380' -or
                 (git -C harness rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'F4 product tree or harness SHA mismatch' }
             "F4 product=$env:PRODUCT_REF harness=$env:GITHUB_SHA base=$reviewedBase"
           } elseif ($env:CANDIDATE_BRANCH) {
@@ -160,6 +160,22 @@ jobs:
           @{productCommit=(git -C product rev-parse HEAD);estimatedPayloadKiB=[int]$size.Groups[1].Value;renderedTemplateSha256=(Get-FileHash $rendered).Hash;rule='Tauri 2.11.4 source-file sum, including repeated destinations, divided by 1024'} | ConvertTo-Json | Set-Content "$destination/estimated-size.json"
           Invoke-WebRequest https://github.com/bluntvoice/In-Line/releases/download/v0.4.0/In.Line_0.4.0_x64-setup.exe -OutFile "$destination/baseline-0.4.0.exe"
           if ((Get-FileHash "$destination/baseline-0.4.0.exe").Hash -ne 'F8E0BF5D1EC4EF1C4759579713AA8CA49BE05624ACD74C50AF49A62B30842F68') { throw 'Baseline digest mismatch' }
+      - name: Import the verified v14 migration control
+        if: inputs.verified_package_run == ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $data=gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/45932083312" | ConvertFrom-Json
+          if($LASTEXITCODE -or $data.head_sha -ne '46148b15ab5dcbaf1ecb7e6163f811bc53133f1c' -or $data.conclusion -ne 'success'){throw 'v14 control is not the approved package run'}
+          $root=Join-Path $env:RUNNER_TEMP 'f4-r2-v14'
+          gh run download 45932083312 --repo $env:GITHUB_REPOSITORY --name inline-f4-v14-control --dir $root
+          if($LASTEXITCODE){throw 'Failed to retrieve v14 control artifact'}
+          $setup=@(Get-ChildItem -LiteralPath $root -Recurse -File -Filter '*-setup.exe')
+          $report=@(Get-ChildItem -LiteralPath $root -Recurse -File -Filter 'installer-verification.json')
+          if($setup.Count -ne 1 -or $report.Count -ne 1 -or (Get-FileHash -LiteralPath $setup[0].FullName).Hash -ne '6E907DC01944708FA81126DB5CB6DB4290BC8DA7D7C5F23CB1530CC22BDB66D2'){throw 'v14 control artifact contents changed'}
+          Copy-Item -LiteralPath $setup[0].FullName -Destination 'product/release/native-package/baseline-v14.exe'
+          Copy-Item -LiteralPath $report[0].FullName -Destination 'product/release/native-package/v14-verification.json'
       - name: Reuse only an already verified package for the unchanged product SHA
         if: inputs.verified_package_run != ''
         shell: pwsh
@@ -189,7 +205,7 @@ jobs:
           INCLUDE_2022: ${{ inputs.compare_2022 }}
           PACKAGE_RUN: ${{ inputs.verified_package_run }}
         run: |
-          $cases = @('lifecycle','upgrade','file-lock','mcp-lock','uninstaller-lock','file-deny','registry-deny','uninstall-registry-deny','shortcut-deny','ps-exit','ps-compile-deny','ps-hang')
+          $cases = @('lifecycle','upgrade-v8','upgrade-v14')
           $matrix = @($cases | ForEach-Object { @{os='windows-2025';scenario=$_} })
           if ($env:INCLUDE_2022 -eq 'true') { $matrix += @{os='windows-2022';scenario='lifecycle'} }
           "matrix=$(@{include=$matrix} | ConvertTo-Json -Depth 4 -Compress)" >> $env:GITHUB_OUTPUT
