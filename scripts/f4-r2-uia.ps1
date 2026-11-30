@@ -134,3 +134,66 @@ function R2-StatsNative {
     }
   }
 }
+function R2-RelationRead([string]$phase){
+  $value=& python -X utf8 (Join-Path $PSScriptRoot 'f4-r2-relation.py') $db $phase
+  if($LASTEXITCODE){throw 'Parent relation SQLite verification failed'}
+  $body=$value -join [Environment]::NewLine
+  $body|Set-Content -LiteralPath "$Output/r2-parent-$phase.json" -Encoding utf8
+  $body
+}
+function R2-ParentRestart {
+  if(($records|Where-Object name -eq 'r1-business-relationship').status -ne 'PASS'){
+    throw 'Parent business sequence failed before the restart check'
+  }
+  $before=R2-RelationRead 'after'
+  $owned=Get-Process -Id $process.Id
+  if($owned.StartTime.ToUniversalTime().Ticks -ne $ticks -or $owned.Path -ne $Exe){throw 'Cannot identify the exact test child for restart'}
+  $process.Kill($true)
+  if(!$process.WaitForExit(10000)){throw 'Verified test child did not exit'}
+  $script:process=[Diagnostics.Process]::Start($info)
+  $script:ticks=$process.StartTime.ToUniversalTime().Ticks
+  $script:stdout=$process.StandardOutput.ReadToEndAsync()
+  $script:stderr=$process.StandardError.ReadToEndAsync()
+  $end=[datetime]::UtcNow.AddSeconds(25)
+  do{
+    $script:window=[InlineUiWindow]::ProductWindow([uint32]$process.Id,'In Line｜排着呢')
+    if($window -ne [IntPtr]::Zero){break}
+    Start-Sleep -Milliseconds 180
+  }while([datetime]::UtcNow -lt $end -and !$process.HasExited)
+  if($window -eq [IntPtr]::Zero -or $process.SessionId -ne $pidSession){throw 'Reopened window was not admitted'}
+  R1-Open '待办队列' 'F4 R1 child'
+  [void](Get-Control '^设置所属任务$' 'ComboBox')
+  [void](Get-Control '^child attribute$' 'Text')
+  $after=R2-RelationRead 'reopen'
+  if($after -cne $before){throw 'Relationship attributes or history changed after restart'}
+  Screen 'r2-parent-after-restart'
+  R1-WriteTree 'r2-parent-after-restart'
+  @{relationships=3;persistent=$true;actualAppRestart=$true;hwndDpi=[InlineUiWindow]::GetDpiForWindow($window)}
+}
+function R2-TimelineScope {
+  $scale=$env:F4_R2_EXTENDED -eq '1'
+  try{
+    if($scale){
+      $dpi=Set-HostedDisplayScale 125
+      [void][InlineUiWindow]::ShowWindow($window,3)
+      if($dpi -ne 120){throw '125 percent did not reach the product HWND'}
+    }
+    R1-Timeline
+    if($scale){Screen 'r2-timeline-window-after'}
+  }finally{
+    if($scale -and [InlineUiWindow]::GetDpiForWindow($window) -ne 96){[void](Set-HostedDisplayScale 100)}
+  }
+}
+function R2-VerifyTimelineSummary {
+  foreach($s in '已记录本轮处理，事项进入暂缓队列','R1 v1 主动作','R1 v2 主动作','R1 独立业务审计','F4 R1 memo'){
+    [void](R1-One $s 'Text')
+    if(@(R1-Visible $s 'Button' -IncludeScrolled).Count){throw "Summary stays keyboard-expandable: $s"}
+  }
+  if(@(R1-Visible '原始记录' '' -IncludeScrolled).Count){throw 'Hidden raw list remains in the accessibility tree'}
+  foreach($hidden in 'R1 v1 队列原文','R1 v2 队列原文'){
+    if(@(R1-Visible $hidden '' -IncludeScrolled).Count){throw "Raw automatic log unexpectedly shown: $hidden"}
+  }
+  R1-WriteTree 'r2-timeline-summary'
+  Screen 'r2-timeline-summary'
+  @{summaryOnly=$true;noDisclosure=$true;v1AndV2=$true;auditIndependent=$true;hwndDpi=[InlineUiWindow]::GetDpiForWindow($window)}
+}

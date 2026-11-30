@@ -18,24 +18,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: baseline-trace
-            mode: r2-date-input
-            trace: '1'
-            extended: '0'
-            run: '46339407551'
-            commit: 8740ecf05749c28065888444436713d627f4436e
-            branch: diagnostics/v050-f4-r2-w02-trace
-          - label: fix-navigation
+          - label: fixed-uninstall
             mode: r2-date-input
             trace: '0'
             extended: '0'
-            run: '46339658265'
-            commit: 63c30b1259804988551b78faa9fe5b0f38222fd6
-            branch: diagnostics/v050-f4-r2-w02-fix
-          - label: fix-boundaries
-            mode: r2-date-input
-            trace: '0'
-            extended: '1'
             run: '46339658265'
             commit: 63c30b1259804988551b78faa9fe5b0f38222fd6
             branch: diagnostics/v050-f4-r2-w02-fix

@@ -177,7 +177,7 @@ function Screen-PhysicalFrame([string]$label){
   }finally{[void][InlineUiWindow]::SetThreadDpiAwarenessContext($previous)}
 }
 function Screen([string]$label){
-  if($env:F4_R1_MODE -eq 'dpi125-extended' -and [InlineUiWindow]::GetDpiForWindow($window) -eq 120){
+  if($env:F4_R1_MODE -in 'dpi125-extended','r2-timeline','r2-parent' -and [InlineUiWindow]::GetDpiForWindow($window) -eq 120){
     [void][InlineUiWindow]::SetForegroundWindow($window)
     [uint32]$owner=0
     [void][InlineUiWindow]::GetWindowThreadProcessId([InlineUiWindow]::GetForegroundWindow(),[ref]$owner)
@@ -364,6 +364,8 @@ try {
     switch($env:F4_R1_MODE){
       'r2-date-direct' {R2-StatsNative}
       'r2-date-input' {R2-StatsNative}
+      'r2-timeline' {R2-TimelineScope}
+      'r2-parent' {R1-Business}
       'timeline' {R1-Timeline}
       'statistics' {R1-Stats}
       'statistics-state' {R1-StatsState}

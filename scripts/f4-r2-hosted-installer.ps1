@@ -46,7 +46,7 @@ $sha=(Get-FileHash -LiteralPath $exe[0].FullName).Hash
 if($v.ExpectedCommit -ne $Commit -or !$v.PayloadMatched -or $v.Sha256 -ne $sha -or $p.build.exactCommit -ne $Commit -or $p.build.sourceDirty -or !$p.nsisPayloadMatched -or $p.build.databaseSchemaVersion -ne 15 -or $p.build.mcpVersion -ne 1){
     throw 'Development installer identity, payload or schema mismatch'
 }
-$evidence=[ordered]@{productCommit=$Commit;harnessCommit=$env:GITHUB_SHA;buildRun=$BuildRun;installerSha256=$sha;installed=$false;uninstalled=$false;payload=@();guiExit=$null}
+$evidence=[ordered]@{productCommit=$Commit;harnessCommit=$env:GITHUB_SHA;buildRun=$BuildRun;installerSha256=$sha;installed=$false;uninstalled=$false;payload=@();guiExit=$null;uninstallStubExit=$null;remainingPayload=@();remainingRegistration=$null;remainingProductProcesses=@()}
 try{
     $setup=Start-Process -FilePath $exe[0].FullName -ArgumentList "/S /D=$install" -WindowStyle Hidden -PassThru
     if(!$setup.WaitForExit(120000) -or $setup.ExitCode -ne 0){throw 'Isolated NSIS install did not complete successfully'}
@@ -64,11 +64,31 @@ try{
     & $ps -NoProfile -STA -File (Join-Path $PSScriptRoot 'f4-native-uia.ps1') -Exe (Join-Path $install 'in-line.exe') -Output $output
     $evidence.guiExit=$LASTEXITCODE
 }finally{
-    if($evidence.installed -and $null -ne $evidence.guiExit -and !(Get-Process -Name 'in-line','in-line-cli','in-line-mcp' -ErrorAction SilentlyContinue)){
+    if($evidence.installed -and $null -ne $evidence.guiExit){
         $uninstaller=Join-Path $install 'uninstall.exe'
-        if(Test-Path -LiteralPath $uninstaller -PathType Leaf){
-            $un=Start-Process -FilePath $uninstaller -ArgumentList '/S' -WindowStyle Hidden -PassThru
-            $evidence.uninstalled=$un.WaitForExit(120000) -and $un.ExitCode -eq 0 -and !(Test-Path -LiteralPath (Join-Path $install 'in-line.exe'))
+        $names='in-line','in-line-cli','in-line-mcp'
+        $evidence.remainingProductProcesses=@(Get-Process -Name $names -ErrorAction SilentlyContinue | Select-Object Id,ProcessName)
+        if(!$evidence.remainingProductProcesses.Count -and (Test-Path -LiteralPath $uninstaller -PathType Leaf)){
+            $privateTemp=Join-Path $lab 'uninstall-temp'
+            [void][IO.Directory]::CreateDirectory($privateTemp)
+            $un=Start-Process -FilePath $uninstaller -ArgumentList '/S' -Environment @{TEMP=$privateTemp;TMP=$privateTemp} -WindowStyle Hidden -PassThru
+            if($un.WaitForExit(120000)){
+                $evidence.uninstallStubExit=$un.ExitCode
+                # The NSIS stub can finish before its temporary copy removes the installed files.
+                $deadline=[datetime]::UtcNow.AddSeconds(45)
+                $files=$p.records | ForEach-Object {"$($_.name).exe"}
+                $arpKeys=@('HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\In Line','HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\In Line','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\In Line')
+                do {
+                    $evidence.remainingPayload=@($files | Where-Object {Test-Path -LiteralPath (Join-Path $install $_)})
+                    $evidence.remainingRegistration=@($arpKeys | Where-Object {
+                        $entry=Get-ItemProperty -LiteralPath $_ -ErrorAction SilentlyContinue
+                        $entry -and $entry.InstallLocation -and ([string]$entry.InstallLocation).TrimEnd('\') -eq $install
+                    })
+                    if(!$evidence.remainingPayload.Count -and !$evidence.remainingRegistration.Count){break}
+                    Start-Sleep -Milliseconds 250
+                } while([datetime]::UtcNow -lt $deadline)
+                $evidence.uninstalled=$evidence.uninstallStubExit -eq 0 -and !$evidence.remainingPayload.Count -and !$evidence.remainingRegistration.Count
+            }
         }
     }
     ConvertTo-Json -InputObject $evidence -Depth 8 | Set-Content -LiteralPath "$output/r2-package-install.json" -Encoding utf8

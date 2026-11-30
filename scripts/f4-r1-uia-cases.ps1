@@ -4,7 +4,7 @@ function R1-CheckBusiness([string]$title,[string]$state,[string]$expected='-'){
   $row
 }
 function R1-Business {
-  if($env:F4_R1_MODE -notin 'business-last','business-tail'){
+  if($env:F4_R1_MODE -notin 'business-last','business-tail','r2-parent'){
   Step 'r1-business-new-edit-defer-queue' {
     R1-NewTask 'F4 R1 main' 'original'
     R1-Open '待办队列' 'F4 R1 main'
@@ -65,7 +65,7 @@ function R1-Business {
     Click '^关闭$'
     @{parentId=$parent.parent;changedAndRemoved=$true;independentAttributes=$true}
   }
-  if($env:F4_R1_MODE -notin 'business-last','business-tail'){
+  if($env:F4_R1_MODE -notin 'business-last','business-tail','r2-parent'){
   Step 'r1-business-urgent-deadline' {
     try{Click '^关闭$'}catch{}
     Click '^待办队列(?:\s+\d+)?$'
@@ -82,6 +82,10 @@ function R1-Business {
     try{Click '^关闭$'}catch{}
     @{deadline='one-hour preset';urgency=$true}
   }
+  }
+  if($env:F4_R1_MODE -eq 'r2-parent'){
+    Step 'r2-parent-restart-and-history' {R2-ParentRestart}
+    return
   }
   Step 'r1-business-future-and-early-entry' {
     try{Click '^关闭$'}catch{}
@@ -107,7 +111,7 @@ function R1-Business {
     if($handled.work.Count -ne 1 -or [datetime]$handled.work[0].handled_at -ge $planned){throw 'Processing event was not recorded before the planned date'}
     @{reservation=$before.allocations[0].daily_sequence;scheduledDate=$planned.ToString('yyyy-MM-dd');originalVoided=$true;handledEarly=$true}
   }
-  if($env:F4_R1_MODE -ne 'business-last'){
+  if($env:F4_R1_MODE -notin 'business-last','r2-parent'){
   Step 'r1-business-merge-trash-restore' {
     try{Click '^关闭$'}catch{}
     Click '^待办队列(?:\s+\d+)?$'
@@ -132,7 +136,7 @@ function R1-Business {
     @{merge=$true;trash=$true;restore=$true}
   }
   }
-  if($env:F4_R1_MODE -notin 'business-last','business-tail'){
+  if($env:F4_R1_MODE -notin 'business-last','business-tail','r2-parent'){
   Step 'r1-business-restart' {
     try{Click '^关闭$'}catch{}
     Click '^待办队列(?:\s+\d+)?$'

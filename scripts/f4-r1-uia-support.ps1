@@ -74,9 +74,20 @@ function R1-Select([string]$control,[string]$option){
   $combo=Get-Control $control 'ComboBox'
   Set-InputFocus $combo
   [Windows.Forms.SendKeys]::SendWait('%{DOWN}')
-  $parent=[Windows.Automation.AutomationElement]::FromHandle([InlineUiWindow]::GetForegroundWindow())
-  $list=$parent.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)
-  $entry=@($list|Where-Object {$_.Current.Name -match $option -and -not $_.Current.IsOffscreen -and $_.Current.ControlType.ProgrammaticName -in 'ControlType.ListItem','ControlType.MenuItem'})
+  $end=[datetime]::UtcNow.AddSeconds(6)
+  $entry=@()
+  do{
+    $front=[InlineUiWindow]::GetForegroundWindow()
+    [uint32]$candidateOwner=0
+    [void][InlineUiWindow]::GetWindowThreadProcessId($front,[ref]$candidateOwner)
+    if($candidateOwner -eq $process.Id){
+      $parent=[Windows.Automation.AutomationElement]::FromHandle($front)
+      $list=$parent.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)
+      $entry=@($list|Where-Object {$_.Current.Name -match $option -and !$_.Current.IsOffscreen -and $_.Current.ControlType.ProgrammaticName -in 'ControlType.ListItem','ControlType.MenuItem'})
+      if($entry.Count){break}
+    }
+    Start-Sleep -Milliseconds 120
+  }while([datetime]::UtcNow -lt $end)
   if($entry.Count -ne 1){throw "Expected one option $option, found $($entry.Count)"}
   [uint32]$owner=0
   [void][InlineUiWindow]::GetWindowThreadProcessId([InlineUiWindow]::GetForegroundWindow(),[ref]$owner)
@@ -165,6 +176,9 @@ function R1-Timeline {
     R1-WriteTree 'timeline-collapsed'
     @{sqlRecords=$rows.Count;syntheticHistory='v1, v2, audit';guiNote=$true}
   }
+  if($env:F4_R1_MODE -eq 'r2-timeline'){
+    Step 'r2-timeline-summary-only' {R2-VerifyTimelineSummary}
+  }else{
   Step 'r1-timeline-keyboard-and-raw' {
     $action='已记录本轮处理，事项进入暂缓队列'
     foreach($label in @($action,'R1 v1 主动作','R1 v2 主动作')){
@@ -191,6 +205,7 @@ function R1-Timeline {
       R1-Raw $false
     }
     @{action=$action;detailListsPerExpandedGroup=1;fixtureVersions=@(1,2);keyboard='focus-checked Enter'}
+  }
   }
   Step 'r1-timeline-edit-then-delete' {
     $text=R1-One 'F4 R1 memo' 'Text'
