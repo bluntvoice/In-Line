@@ -71,6 +71,66 @@ function R2-StatsNative {
     }finally{
       R2-DateState 'end'
       R2-ApplicationErrors
+      if($env:F4_R2_TRACE -eq '1' -and !$process.HasExited){
+        [void][InlineUiWindow]::SetForegroundWindow($window)
+        [uint32]$owner=0
+        [void][InlineUiWindow]::GetWindowThreadProcessId([InlineUiWindow]::GetForegroundWindow(),[ref]$owner)
+        if($owner -eq $process.Id){[Windows.Forms.SendKeys]::SendWait('{F9}')}
+        R1-WriteTree 'r2-renderer-console'
+        try{Screen 'r2-renderer-console'}catch{Write-Host "Trace capture: $($_.Exception.Message)"}
+      }
+    }
+  }
+  if($env:F4_R2_EXTENDED -eq '1'){
+    Step 'r2-statistics-boundaries-and-rapid-switch' {
+      $today=[datetime]::Today
+      $start=$today.AddDays(-2)
+      $day=Get-Control '^Day 开始日期$' 'Spinner'
+      Set-InputFocus $day
+      [Windows.Forms.SendKeys]::SendWait('{DELETE}')
+      [void](Get-Control '^请输入有效的开始日期和结束日期$' 'Text')
+      R1-Date '开始日期' $today.AddDays(1)
+      [void](Get-Control '^开始日期不能晚于结束日期$' 'Text')
+      R1-Date '开始日期' $start
+      [void](R1-Range '自定义' $start $today $start.AddDays(-3) $start.AddDays(-1) '前一等长周期')
+      foreach($label in '上周','本月','上月','本季度','上季度','本周','自定义'){
+        Click ('^'+$label+'$')
+      }
+      [void](R1-Range '自定义' $start $today $start.AddDays(-3) $start.AddDays(-1) '前一等长周期')
+      [void](Get-Control '^工作量趋势$' 'Text')
+      R2-DateState 'after-rapid-switch'
+      Screen 'r2-boundaries-restored'
+      @{emptyAndReverseValidation=$true;presets=7;customRestored=$true}
+    }
+    Step 'r2-statistics-native-report-and-png' {
+      $today=[datetime]::Today
+      $p=(R1-DateText $today.AddDays(-2) $today)
+      Click '^生成报告$'
+      Click '原生工作报告'
+      Click '^预览报告$'
+      [void](Get-Control '^自定义周期工作报告$')
+      Click '^复制报告$'
+      $end=[datetime]::UtcNow.AddSeconds(5)
+      do{
+        $note=[Windows.Forms.Clipboard]::GetText()
+        if($note -match '本统计周期共处理 0 项'){break}
+        Start-Sleep -Milliseconds 120
+      }while([datetime]::UtcNow -lt $end)
+      if(!$note.Contains("统计期间为 $p。") -or !$note.Contains('本统计周期共处理 0 项')){throw 'Report differs from the known empty work-history fixture'}
+      $note|Set-Content -LiteralPath "$Output/r2-custom-report.txt" -Encoding utf8
+      Click '^关闭$'
+      Click '^导出图表$'
+      Click '^导出 300 DPI PNG$'
+      $path=Join-Path $lab 'r2-custom.png'
+      Dialog 'save' $path
+      $end=[datetime]::UtcNow.AddSeconds(10)
+      while(!(Test-Path -LiteralPath $path) -and [datetime]::UtcNow -lt $end){Start-Sleep -Milliseconds 160}
+      $image=[Drawing.Image]::FromFile($path)
+      try{if([math]::Abs($image.HorizontalResolution-300) -gt 0.5){throw 'Incorrect native PNG DPI'}}
+      finally{$image.Dispose()}
+      Copy-Item -LiteralPath $path -Destination "$Output/r2-custom.png"
+      R2-DateState 'after-report-and-png'
+      @{reportRange=$p;emptyEventCount=0;pngSha256=(Get-FileHash -LiteralPath $path).Hash}
     }
   }
 }
