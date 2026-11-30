@@ -3,13 +3,38 @@
 | 项目 | 基线与状态 |
 | --- | --- |
 | 定稿日期 | 2026-11-24（北京时间） |
-| 开发基线 | `feat/scheduled-items`，`af3becb8994108a34a78011147cdae7a31ad26a4`，业务 schema v14 |
+| 阶段 0 输入基线 | `feat/scheduled-items`，`af3becb8994108a34a78011147cdae7a31ad26a4`，业务 schema v14 |
 | 产品输入 | `feat/f1-f2-optimizations`，`eaccb54ab494a30770b35f2721dc5c11ee720ca4`。参考 `d951e2e`（需求）、`b9befb0`（F1）、`823759d`（F2）、`eaccb54`（F3） |
 | 共同祖先 | `main`，`1baac96252af2665274f2a955b3adacfa80519fd` |
-| 集成分支 | `codex/v050-f1-f2-f3`。本轮为阶段 0 PRD 定稿及提交前静态核验 |
+| 集成分支 | `codex/v050-f1-f2-f3`。阶段 0 定稿时建立 |
 | 关联规范 | [未来事项](future-items.md)、[备份恢复](backup-restore.md)、[发布与测试](release-testing.md)、[项目协作规则](../../AGENTS.md)、[P3-D 发布门禁](../MCP_PHASE3D_RELEASE_GATES.md) |
 
-本 PRD 以 v0.5.0 的现有实现为起点。F1 补齐本月、本季度及同期比较。F2 将同一业务动作的自动日志归组展示。F3 让已存在的待复核冲突副本在有充分对应证据时安全复用。本轮仅建立独立 Clone、本地分支及定稿本文件。产品源码变更、数据库迁移、测试、Git Commit / Push 和自动 CI 分别依后续授权执行。
+本 PRD 以 v0.5.0 的现有实现为起点。F1 补齐本月、本季度及同期比较。F2 将同一业务动作的自动日志归组展示。F3 让已存在的待复核冲突副本在有充分对应证据时安全复用。阶段 0 仅建立独立 Clone、本地分支及定稿本文件。产品源码变更、数据库迁移、测试、Git Commit / Push 和自动 CI 分别依后续授权执行。
+
+## 阶段 4-R2 限定开发基线批准
+
+用户于 2026-11-30（北京时间）正式批准以下产品身份作为 v0.5.0 后续功能开发的限定基线。
+
+| 项目 | 已批准的产品身份 |
+| --- | --- |
+| 集成分支 | codex/v050-f1-f2-f3 |
+| 产品验收提交 SHA | 42271c6f89cb00f6e5d043d2ba7ad5d3105bd2cc |
+| 产品验收 Git tree | d9b29bf1625ae35423d4179406d91ffff8483380 |
+| 数据库 schema | v15 |
+| MCP 协议及工具数 | v1，16 项 |
+
+认可阶段 4-R2 的 F1/F2/F3、父子事项、迁移、备份恢复、CLI/MCP、原生审批和标准 Windows CI 成果。F1/F2/F3 集中开发、修复及验收已限定收口，暂不启动阶段 4-R3。后续功能工作须另行提出。纯文档提交可以推进分支 HEAD，产品验收基线仍以表中完整 SHA 和 tree 为准。阶段 4 完整验收仍未通过，正式安装、合并、Tag、Release 和发布须另行批准。 [产品基线标准 CI](https://github.com/bluntvoice/In-Line/actions/runs/46362972291/job/141662096432)
+
+| 未完成门禁或独立待办 | 状态与处理 |
+| --- | --- |
+| I-03 原生 GUI 和 DPI | BLOCKED。150% 和 200% 缺少实际原生验收证据。 |
+| I-06 安装器 | FAIL。保留 NSIS ps-hang 历史失败和既有兼容性限制，阶段 4-R2 未重跑该场景。继续保留安全等待、事务保护、恢复屏障及原始断言，禁止对同一人为暂停场景重复调查或测试。 [R2-B 决策](../MCP_PHASE2C_R2_B_CLOSEOUT.md) |
+| I-07 阶段 4 完整验收 | BLOCKED。待所需门禁与证据闭环。 |
+| G00 / I1 | G00 保持 open。I1 初验未通过，隔离执行继续 BLOCKED。其他已登记的缺陷、兼容性限制和独立发布门禁按原记录保留。 [P3-D 发布门禁](../MCP_PHASE3D_RELEASE_GATES.md) |
+| 125% 默认窗口尺寸 | 待后续 UI 优化。1024×768 托管桌面中，重启后的默认窗口边界可能超出屏幕，已验证最大化后可继续操作。 [原生窗口证据](https://github.com/bluntvoice/In-Line/actions/runs/46344057720/job/141602130204) |
+| F1 跨 DST 趋势分桶 | 已知限制保留。后端使用单一固定偏移及实际时长阈值，跨 DST 靠近日界的趋势桶可能相差一天，接近日桶和周桶的切换阈值时也可能受时差影响。查询的本地自然日半开区间按原口径执行。 |
+
+原 31 项验收矩阵保留制定时的用例口径。后续时间线验收按阶段 4-R2 的简化展示决定执行，矩阵中提到的原始记录展开只用于解释历史证据。中文样例、原生截图和历史证据保护要求适用于后续实际验收。 [项目协作规则](../../AGENTS.md#7-原生-gui-验收与证据保全)
 
 ## F1 七种统计范围
 
@@ -103,7 +128,7 @@ F3 局限于 GUI 合并式恢复。恢复权限、G00 完整备份/整库恢复�
 
 已核对 [标准 CI](../../.github/workflows/ci.yml)。`push.branches` 包含 `codex/**`，且无路径过滤，因此仅含 PRD 的推送也会触发 `windows-latest` 的 `Verify Windows build`；PR 也是触发入口。runner 以 `contents: read` checkout 已提交代码，检查 Actions 运行时策略，装 Node 24 和 Rust stable/rustfmt，读写 npm/Rust 缓存，执行 `npm ci/test/run build`、`cargo fmt --check` 和 `cargo test --locked`，核对三个 debug EXE 与 `GITHUB_SHA`，运行实际 MCP sidecar 的契约及匿名 stdio/认证检查。日志、依赖和缓存流量、构建产物、Runner 时间，以及现有套件的临时合成库、备份、profile、IPC 和子进程属于该次执行副作用。匿名检查本身不使用正式凭据或业务宿主，整个 Rust 测试套件含宿主相关夹具，应按实际候选用例检查。获批的运行不得通过伪造 `GITHUB_ACTIONS` 取代托管条件。
 
-[开发构建](../../.github/workflows/dev-build.yml)和[原生 NSIS 验收](../../.github/workflows/native-nsis-acceptance.yml)是手动工作流，[正式 Release](../../.github/workflows/release.yml)由 Tag 触发。标准 CI 流程不发布安装包或 Release。阶段 0 候选提交范围只有本 PRD，推送及其自动 CI 待批。
+[开发构建](../../.github/workflows/dev-build.yml)和[原生 NSIS 验收](../../.github/workflows/native-nsis-acceptance.yml)是手动工作流，[正式 Release](../../.github/workflows/release.yml)由 Tag 触发。标准 CI 流程不发布安装包或 Release。阶段 0 定稿时，候选提交范围只有本 PRD，推送及其自动 CI 当时另行审批。
 
 ## 31 项验收检查清单
 
