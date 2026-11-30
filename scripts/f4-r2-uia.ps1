@@ -1,0 +1,76 @@
+function R2-DateState([string]$name){
+  $rows=@(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'")
+  $related=@($process.Id)
+  for($i=0;$i -lt 8;$i++){
+    $added=@($rows|Where-Object {$_.ParentProcessId -in $related -and $_.ProcessId -notin $related}|ForEach-Object {[int]$_.ProcessId})
+    if(!$added){break}
+    $related+=$added
+  }
+  $info=@(Get-Process -Id $related -ErrorAction SilentlyContinue|ForEach-Object {
+    @{pid=$_.Id;exe=$_.ProcessName;privateMiB=[math]::Round($_.PrivateMemorySize64/1MB,1);cpuSeconds=$_.CPU;handles=$_.HandleCount}
+  })
+  $snapshot=@{stage=$name;hwnd=$window.ToInt64();windowDpi=[InlineUiWindow]::GetDpiForWindow($window);appExited=$process.HasExited;processes=$info}
+  try{
+    $f=[Windows.Automation.AutomationElement]::FocusedElement
+    $snapshot.focus=$f.Current.Name
+    $snapshot.visibleNames=@(Children|ForEach-Object {$_.Current.Name}|Where-Object {$_ -match '日期|截止|待办|统计|报告|[0-9]{4}-[0-9]{2}-[0-9]{2}'}|Select-Object -First 35)
+  }catch{$snapshot.accessibilityError=$_.Exception.Message}
+  ConvertTo-Json -InputObject $snapshot -Depth 7 -Compress | Add-Content -LiteralPath "$Output/r2-stats-native-trace.jsonl" -Encoding utf8
+  Write-Host "F4_R2_STATS $name focus=$($snapshot.focus) renderers=$(@($info|Where-Object exe -eq 'msedgewebview2').Count)"
+}
+function R2-ApplicationErrors {
+  $records=@(Get-WinEvent -FilterHashtable @{LogName='Application';StartTime=$process.StartTime;Id=@(1000,1001,1002)} -ErrorAction SilentlyContinue | Where-Object {$_.Message -match '(?i)in-line.exe|msedgewebview2.exe'}|Select-Object -First 12 TimeCreated,Id,ProviderName,Message)
+  ConvertTo-Json -InputObject $records -Depth 4 | Set-Content -LiteralPath "$Output/r2-application-errors.json" -Encoding utf8
+}
+function R2-Pointer([string]$name,[string]$type){
+  $node=Get-Control $name $type
+  if($node.Current.IsOffscreen){throw "Native pointer target is not visible: $name"}
+  $b=$node.Current.BoundingRectangle
+  [uint32]$owner=0
+  [void][InlineUiWindow]::GetWindowThreadProcessId([InlineUiWindow]::GetForegroundWindow(),[ref]$owner)
+  if($owner -ne $process.Id -or $b.IsEmpty){throw 'Physical input target is not the admitted app'}
+  if(![InlineUiWindow]::SetCursorPos([int]($b.X+$b.Width/2),[int]($b.Y+$b.Height/2))){throw 'Could not move the native pointer'}
+  [InlineUiWindow]::mouse_event(2,0,0,0,[IntPtr]::Zero)
+  [InlineUiWindow]::mouse_event(4,0,0,0,[IntPtr]::Zero)
+}
+function R2-StatsNative {
+  $edit=$env:F4_R1_MODE -eq 'r2-date-input'
+  Step 'r2-statistics-launch-and-fixture' {
+    R1-NewTask 'F4 R2 statistics fixture'
+    Click '^统计中心$';Click '^自定义$'
+    [void](Get-Control '^开始日期$' 'Edit')
+    R2-DateState 'custom-default'
+  }
+  Step 'r2-statistics-native-navigation' {
+    try{
+      $today=[datetime]::Today
+      if($edit){
+        $from=$today.AddDays(-2)
+        R1-Date '开始日期' $from
+        R2-DateState 'after-start-edit'
+        R1-Date '结束日期' $today
+        [void](R1-Range '自定义' $from $today $from.AddDays(-3) $from.AddDays(-1) '前一等长周期')
+        R2-DateState 'after-end-edit'
+        Screen 'r2-before-blur'
+        R2-Pointer '^统计中心$' 'Text'
+        [void](R1-Range '自定义' $from $today $from.AddDays(-3) $from.AddDays(-1) '前一等长周期')
+        R2-DateState 'after-pointer-blur'
+      }
+      R2-Pointer '^待办队列(?:\s+\d+)?$' 'Button'
+      [void](Get-Control '^待办队列$' 'Text')
+      R2-DateState 'queue-return'
+      R2-Pointer '^F4 R2 statistics fixture$' 'DataItem'
+      [void](Get-Control '^复制事项标题：F4 R2 statistics fixture$' 'Button')
+      Click '^关闭$'
+      R2-Pointer '^统计中心$' 'Button'
+      [void](Get-Control '^开始日期$' 'Edit')
+      if($edit){[void](R1-Range '自定义' $from $today $from.AddDays(-3) $from.AddDays(-1) '前一等长周期')}
+      R2-DateState 'statistics-return'
+      Screen 'r2-statistics-return'
+      @{edit=$edit;navigation='pointer';details=$true;periodRestored=$true}
+    }finally{
+      R2-DateState 'end'
+      R2-ApplicationErrors
+    }
+  }
+}

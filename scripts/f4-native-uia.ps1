@@ -360,7 +360,10 @@ try {
   if($env:F4_R1_MODE){
     . (Join-Path $PSScriptRoot 'f4-r1-uia-support.ps1')
     . (Join-Path $PSScriptRoot 'f4-r1-uia-cases.ps1')
+    . (Join-Path $PSScriptRoot 'f4-r2-uia.ps1')
     switch($env:F4_R1_MODE){
+      'r2-date-direct' {R2-StatsNative}
+      'r2-date-input' {R2-StatsNative}
       'timeline' {R1-Timeline}
       'statistics' {R1-Stats}
       'statistics-state' {R1-StatsState}
