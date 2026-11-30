@@ -18,6 +18,7 @@ public static class InlineUiWindow {
  [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr window,uint attr,out Frame bounds,uint size);
  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd,IntPtr after,int x,int y,int w,int h,uint flags);
  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x,int y);
+ [DllImport("user32.dll")] public static extern bool SetPhysicalCursorPos(int x,int y);
  [DllImport("user32.dll")] public static extern void mouse_event(uint flags,uint x,uint y,uint data,IntPtr extra);
  delegate bool Enumerate(IntPtr hwnd, IntPtr param);
  [DllImport("user32.dll")] static extern bool EnumWindows(Enumerate callback, IntPtr param);
@@ -262,23 +263,35 @@ function Invoke-Approval([string]$mode){
 }
 function Set-HostedDisplayScale([int]$scale){
   Start-Process 'ms-settings:display'
-  $until=[DateTime]::UtcNow.AddSeconds(12)
+  $until=[DateTime]::UtcNow.AddSeconds(22)
   $combo=$null
+  $owners=[Collections.Generic.HashSet[string]]::new()
   while(!$combo -and [DateTime]::UtcNow -lt $until){
-    $active=[InlineUiWindow]::GetForegroundWindow()
-    [uint32]$owner=0;[void][InlineUiWindow]::GetWindowThreadProcessId($active,[ref]$owner)
-    $settingsProcess=Get-Process -Id $owner -ErrorAction SilentlyContinue
-    if($settingsProcess.ProcessName -in @('SystemSettings','ApplicationFrameHost') -and $settingsProcess.SessionId -eq $pidSession){
-      $settingsRoot=[Windows.Automation.AutomationElement]::FromHandle($active)
-      $controls=$settingsRoot.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)
-      $combo=$controls|Where-Object {
-        $_.Current.ControlType -eq [Windows.Automation.ControlType]::ComboBox -and
-        ($_.Current.Name -match 'scale|size of text|缩放' -or $_.Current.AutomationId -match 'Scale')
-      }|Select-Object -First 1
+    $top=[Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children,[Windows.Automation.Condition]::TrueCondition)
+    foreach($candidate in $top){
+      try {
+        $ui=$candidate.Current
+        if($ui.IsOffscreen -or !$ui.NativeWindowHandle){continue}
+        $settingsProcess=Get-Process -Id $ui.ProcessId -ErrorAction SilentlyContinue
+        if(!$settingsProcess -or $settingsProcess.SessionId -ne $pidSession -or
+           $settingsProcess.ProcessName -notin 'SystemSettings','ApplicationFrameHost'){continue}
+        [void]$owners.Add($settingsProcess.ProcessName)
+        $controls=$candidate.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)
+        $combo=$controls | Where-Object {
+          $_.Current.ControlType -eq [Windows.Automation.ControlType]::ComboBox -and
+          ($_.Current.Name -match 'scale|size of text|缩放' -or $_.Current.AutomationId -match 'Scale')
+        } | Select-Object -First 1
+        if($combo){
+          $settingsRoot=$candidate
+          $active=[IntPtr]$ui.NativeWindowHandle
+          [void][InlineUiWindow]::SetForegroundWindow($active)
+          break
+        }
+      }catch [Windows.Automation.ElementNotAvailableException]{}
     }
     if(!$combo){Start-Sleep -Milliseconds 250}
   }
-  if(!$combo){throw 'Windows Display Settings did not expose an owned Scale control'}
+  if(!$combo){throw "Windows Display Settings did not expose an owned Scale control for $scale% (seen: $($owners -join ','))"}
   $expand=$combo.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern)
   $expand.Expand()
   $optionsNames=@("$scale%","$scale% (Recommended)","$scale%（推荐）","$scale% (推荐)")

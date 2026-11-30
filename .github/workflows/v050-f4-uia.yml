@@ -18,56 +18,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: timeline-125-recheck
-            mode: r2-timeline
-            scale: '125'
-            trace: '0'
-            extended: '0'
-            approval: '0'
-            run: '46341576057'
-            commit: 42271c6f89cb00f6e5d043d2ba7ad5d3105bd2cc
-            branch: diagnostics/v050-f4-r2-w03-combined
-          - label: parent-125-recheck
-            mode: r2-parent
-            scale: '125'
-            trace: '0'
-            extended: '0'
-            approval: '0'
-            run: '46341576057'
-            commit: 42271c6f89cb00f6e5d043d2ba7ad5d3105bd2cc
-            branch: diagnostics/v050-f4-r2-w03-combined
-          - label: date-125-recheck
+          - label: statistics-125-pinned
             mode: r2-date-input
             scale: '125'
-            trace: '0'
-            extended: '0'
-            approval: '0'
-            run: '46341576057'
-            commit: 42271c6f89cb00f6e5d043d2ba7ad5d3105bd2cc
-            branch: diagnostics/v050-f4-r2-w03-combined
-          - label: date-100-recheck
-            mode: r2-date-input
-            scale: '100'
             trace: '0'
             extended: '1'
-            approval: '0'
-            run: '46341576057'
-            commit: 42271c6f89cb00f6e5d043d2ba7ad5d3105bd2cc
-            branch: diagnostics/v050-f4-r2-w03-combined
-          - label: approval-100-recheck
-            mode: approval
-            scale: '100'
-            trace: '0'
-            extended: '0'
-            approval: '1'
-            run: '46341576057'
-            commit: 42271c6f89cb00f6e5d043d2ba7ad5d3105bd2cc
-            branch: diagnostics/v050-f4-r2-w03-combined
-          - label: statistics-count-100
-            mode: statistics
-            scale: '100'
-            trace: '0'
-            extended: '0'
             approval: '0'
             run: '46341576057'
             commit: 42271c6f89cb00f6e5d043d2ba7ad5d3105bd2cc

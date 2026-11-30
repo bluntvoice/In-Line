@@ -29,7 +29,7 @@ function R2-Pointer([string]$name,[string]$type){
   [uint32]$owner=0
   [void][InlineUiWindow]::GetWindowThreadProcessId([InlineUiWindow]::GetForegroundWindow(),[ref]$owner)
   if($owner -ne $process.Id -or $b.IsEmpty){throw 'Physical input target is not the admitted app'}
-  if(![InlineUiWindow]::SetCursorPos([int]($b.X+$b.Width/2),[int]($b.Y+$b.Height/2))){throw 'Could not move the native pointer'}
+  if(![InlineUiWindow]::SetPhysicalCursorPos([int]($b.X+$b.Width/2),[int]($b.Y+$b.Height/2))){throw 'Could not move the native pointer'}
   [InlineUiWindow]::mouse_event(2,0,0,0,[IntPtr]::Zero)
   [InlineUiWindow]::mouse_event(4,0,0,0,[IntPtr]::Zero)
 }
