@@ -21,7 +21,7 @@ jobs:
       fail-fast: false
       matrix:
         scenario: [native-ui]
-        mode: [dpi125-extended]
+        mode: [business-last]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7

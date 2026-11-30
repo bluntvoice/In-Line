@@ -4,7 +4,7 @@ function R1-CheckBusiness([string]$title,[string]$state,[string]$expected='-'){
   $row
 }
 function R1-Business {
-  if($env:F4_R1_MODE -ne 'business-tail'){
+  if($env:F4_R1_MODE -notin 'business-last','business-tail'){
   Step 'r1-business-new-edit-defer-queue' {
     R1-NewTask 'F4 R1 main' 'original'
     R1-Open '待办队列' 'F4 R1 main'
@@ -53,19 +53,19 @@ function R1-Business {
     R1-NewTask 'F4 R1 child' 'child attribute'
     R1-Open '待办队列' 'F4 R1 child'
     R1-Select '^设置所属任务$' '^F4 R1 parent · '
-    [void](Get-Control '^所属任务已更新$')
+    [void](Get-Control '^当前所属 F4 R1 parent \d+ ' 'Button')
     [void](R1-CheckBusiness 'F4 R1 child' 'parent' 'F4 R1 parent')
     R1-Select '^更换或解除所属$' '^F4 R1 parent two · '
-    [void](Get-Control '^所属任务已更新$')
+    [void](Get-Control '^当前所属 F4 R1 parent two \d+ ' 'Button')
     $parent=R1-CheckBusiness 'F4 R1 child' 'parent' 'F4 R1 parent two'
     Screen 'business-parent'
     R1-Select '^更换或解除所属$' '^不设置所属任务$'
-    [void](Get-Control '^已解除所属任务$')
+    [void](Get-Control '^设置所属任务$' 'ComboBox')
     [void](R1-CheckBusiness 'F4 R1 child' 'unlinked')
     Click '^关闭$'
     @{parentId=$parent.parent;changedAndRemoved=$true;independentAttributes=$true}
   }
-  if($env:F4_R1_MODE -ne 'business-tail'){
+  if($env:F4_R1_MODE -notin 'business-last','business-tail'){
   Step 'r1-business-urgent-deadline' {
     try{Click '^关闭$'}catch{}
     Click '^待办队列(?:\s+\d+)?$'
@@ -101,9 +101,13 @@ function R1-Business {
       throw 'Scheduled reservation was not safely voided'
     }
     Screen 'business-future-early'
-    Click '^关闭$'
-    @{reservation=$before.allocations[0].daily_sequence;scheduledDate=$planned.ToString('yyyy-MM-dd');originalVoided=$true}
+    Click '^本轮已处理$'
+    [void](Get-Control '^已记录本轮处理，事项已进入暂缓队列$')
+    $handled=R1-CheckBusiness 'F4 R1 future' 'deferred'
+    if($handled.work.Count -ne 1 -or [datetime]$handled.work[0].handled_at -ge $planned){throw 'Processing event was not recorded before the planned date'}
+    @{reservation=$before.allocations[0].daily_sequence;scheduledDate=$planned.ToString('yyyy-MM-dd');originalVoided=$true;handledEarly=$true}
   }
+  if($env:F4_R1_MODE -ne 'business-last'){
   Step 'r1-business-merge-trash-restore' {
     try{Click '^关闭$'}catch{}
     Click '^待办队列(?:\s+\d+)?$'
@@ -127,7 +131,8 @@ function R1-Business {
     Click '^关闭$'
     @{merge=$true;trash=$true;restore=$true}
   }
-  if($env:F4_R1_MODE -ne 'business-tail'){
+  }
+  if($env:F4_R1_MODE -notin 'business-last','business-tail'){
   Step 'r1-business-restart' {
     try{Click '^关闭$'}catch{}
     Click '^待办队列(?:\s+\d+)?$'
