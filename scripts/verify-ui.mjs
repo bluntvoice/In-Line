@@ -146,6 +146,8 @@ if (${mode === "timeline"}) {
     if(rule==="hold")await new Promise(resolve=>window.__inlineTimelineHeld[id]=resolve);
     return id===1?logs.map(row=>({...row})):[{id:11,taskId:id,logType:"note",content:"隔离事项记录 "+id,createdAt:time}];
   };
+  window.__inlineStoredTimeline=()=>logs.map(row=>({...row}));
+  specific.addLog=async(taskId,content)=>logs.unshift({id:101,taskId,content,logType:"note",createdAt:time});
   specific.updateLog=async(id,content)=>{logs.find(row=>row.id===id).content=content;};
   specific.deleteLog=async id=>{logs.splice(logs.findIndex(row=>row.id===id),1);};
 }
@@ -232,28 +234,31 @@ try {
     await open(1);
     await rows.nth(5).waitFor();
     assert.equal(await rows.count(),6);
-    const summaries=timeline.locator("summary");
-    assert.equal(await summaries.count(),3);
-    const first=rows.first().locator("details");
-    const originals=first.getByRole("list",{name:"原始记录"});
-    assert.equal(await originals.isVisible(),false);
-    await first.locator("summary").press("Enter");
-    assert.equal(await originals.isVisible(),true);
-    assert.deepEqual(await originals.locator("li p").allTextContents(),[
-      "本轮已处理，移入暂缓事项","退出 2026-09-30 队列：10（本轮已处理）"
+    const storedBefore=await page.evaluate(()=>window.__inlineStoredTimeline());
+    assert.equal(storedBefore.length,9);
+    assert.equal(await timeline.locator("details, summary, [aria-expanded], [tabindex]").count(),0);
+    assert.equal(await rows.locator("time").count(),6);
+    assert.deepEqual(await rows.locator(":scope > p").allTextContents(),[
+      "本轮已处理，移入暂缓事项","保留 pending 原文","本轮已处理，移入暂缓事项",
+      "作废一条结构化处理活动","旧关联记录","状态变更为：已处理"
     ]);
-    assert.equal(await originals.locator("time").count(),2);
-    assert.equal(await rows.nth(1).locator("p").innerText(),"保留 pending 原文");
-    assert.equal(await rows.nth(3).locator("p").innerText(),"作废一条结构化处理活动");
-    assert.equal(await rows.last().locator("p").innerText(),"状态变更为：已处理");
-    await rows.nth(1).getByRole("button",{name:"编辑",exact:true}).click();
-    await rows.nth(1).locator("textarea").fill("修改后仍保留 pending 原文");
-    await rows.nth(1).getByRole("button",{name:"保存",exact:true}).click();
-    await rows.nth(1).getByText("修改后仍保留 pending 原文",{exact:true}).waitFor();
-    if(process.env.INLINE_UI_SCREENSHOT)await page.screenshot({path:process.env.INLINE_UI_SCREENSHOT});
+    const compose=timeline.getByPlaceholder("补充一条普通处理备注");
+    await compose.fill("新增普通备注");
+    await timeline.getByRole("button",{name:"添加",exact:true}).click();
+    await rows.first().getByText("新增普通备注",{exact:true}).waitFor();
+    if(process.env.INLINE_UI_SCREENSHOT){
+      await page.setViewportSize({width:1000,height:820});
+      await page.screenshot({path:process.env.INLINE_UI_SCREENSHOT});
+    }
+    await rows.first().getByRole("button",{name:"编辑",exact:true}).click();
+    await rows.first().locator("textarea").fill("修改后仍保留 pending 原文");
+    await rows.first().getByRole("button",{name:"保存",exact:true}).click();
+    await rows.first().getByText("修改后仍保留 pending 原文",{exact:true}).waitFor();
     page.once("dialog",dialog=>dialog.accept());
-    await rows.nth(1).getByRole("button",{name:"删除",exact:true}).click();
+    await rows.first().getByRole("button",{name:"删除",exact:true}).click();
     await page.getByText("修改后仍保留 pending 原文",{exact:true}).waitFor({state:"detached"});
+    assert.deepEqual(await page.evaluate(()=>window.__inlineStoredTimeline()),storedBefore);
+    assert.equal(await rows.count(),6);
     await close();
     await page.evaluate(()=>{window.__inlineTimelineRules[1]="hold";window.__inlineTimelineRules[4]="fail";});
     await open(1);
@@ -271,7 +276,7 @@ try {
     await alert.getByRole("button",{name:"重试"}).click();
     await rows.getByText("隔离事项记录 4",{exact:true}).waitFor();
     assert.equal(await rows.count(),1);
-    console.log("PASS timeline: v2 and v1 groups, same-second independence, exact expanded rows, notes and audit, keyboard, stale task and retry");
+    console.log("PASS timeline: v2 and v1 groups, same-second independence, summary-only rows, stored logs, notes and audit, stale task and retry");
   }
   if (mode === "history") {
     await page.locator(".sidebar nav button").filter({hasText:"历史归档"}).click();
