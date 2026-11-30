@@ -247,7 +247,7 @@ export default function App(){
   };
 
   if(!data)return <div className="app-loading"><img src="/inline-mark.svg"/>{startupError?<section className="startup-error" role="alert"><h1>队列暂时无法载入</h1><p>{startupError}</p><div><button className="button primary" onClick={()=>void refresh()}>重新载入</button><button className="button secondary" onClick={()=>setEditing(null)}>直接新增取号</button></div><small>数据仍保存在本机，程序不会自动清空数据库。</small></section>:<p>正在整理队列…</p>}
-    {editing!==undefined&&<TaskForm task={editing} masters={emptyMasters} commonDepartments={[]} commonContacts={[]} onClose={()=>setEditing(undefined)} onSaved={()=>{setEditing(undefined);void refresh();}}/>}
+    {editing!==undefined&&<TaskForm key={editing?.id??"new-task"} task={editing} masters={emptyMasters} commonDepartments={[]} commonContacts={[]} onClose={()=>setEditing(undefined)} onSaved={()=>{setEditing(undefined);void refresh();}}/>}
     {message&&<div className="toast">{message}</div>}
   </div>;
   const activeQueue=data.queue.filter(task=>task.hasActiveQueue);
@@ -316,8 +316,8 @@ export default function App(){
         </div>
       </>}
     </main>
-    {editing!==undefined&&<TaskForm task={editing} masters={data.masters??emptyMasters} commonDepartments={frequentDepartments} commonContacts={frequentContacts} onClose={()=>setEditing(undefined)} onCompleteRequested={requestCompletion} onSaved={()=>{setEditing(undefined);void refresh();}}/>}
-    {subtaskParent&&<SubtaskCreateDialog parent={subtaskParent} masters={data.masters??emptyMasters} commonDepartments={frequentDepartments} commonContacts={frequentContacts} onClose={()=>setSubtaskParent(null)} onSaved={task=>{setSubtaskParent(null);setRelationRefreshKey(current=>current+1);toast(`子任务已创建：${displayTicket(task)}`);void refresh();}}/>}
+    {editing!==undefined&&<TaskForm key={editing?.id??"new-task"} task={editing} masters={data.masters??emptyMasters} commonDepartments={frequentDepartments} commonContacts={frequentContacts} onClose={()=>setEditing(undefined)} onCompleteRequested={requestCompletion} onSaved={()=>{setEditing(undefined);void refresh();}}/>}
+    {subtaskParent&&<SubtaskCreateDialog key={subtaskParent.id} parent={subtaskParent} masters={data.masters??emptyMasters} commonDepartments={frequentDepartments} commonContacts={frequentContacts} onClose={()=>setSubtaskParent(null)} onSaved={task=>{setSubtaskParent(null);setRelationRefreshKey(current=>current+1);toast(`子任务已创建：${displayTicket(task)}`);void refresh();}}/>}
     {quickAction&&<TaskQuickActionDialog task={quickAction.task} mode={quickAction.mode} onClose={()=>setQuickAction(null)} onCompleteRequested={requestCompletion} onSaved={()=>{toast(quickAction.mode==="status"?"事项状态已更新":quickAction.task.isUrgent?"已取消加急":"事项已设为加急");setQuickAction(null);void refresh();}}/>}
     {completionPrompt&&<TaskCompletionDialog task={completionPrompt.task} state={completionPrompt.state} onClose={()=>setCompletionPrompt(null)} onComplete={async includeSubtasks=>{await performCompletion(completionPrompt.task,includeSubtasks);setCompletionPrompt(null);}}/>}
     {columnMenu&&<div className="context-backdrop" onPointerDown={()=>setColumnMenu(null)} onContextMenu={event=>{event.preventDefault();setColumnMenu(null);}}><div className="context-menu column-layout-menu" style={{left:Math.max(8,Math.min(columnMenu.x,window.innerWidth-226)),top:Math.max(8,Math.min(columnMenu.y,window.innerHeight-54))}} onPointerDown={event=>event.stopPropagation()} role="menu"><button type="button" role="menuitem" onClick={resetColumnWidths}><RotateCcw size={16}/>恢复本页默认列宽</button></div></div>}

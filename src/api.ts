@@ -6,6 +6,7 @@ import { writeImage,writeText } from "@tauri-apps/plugin-clipboard-manager";
 import type { ArchiveTaskInput,ArchiveTaskResult,BackupInfo,BackupMergeResult,BootstrapData,CompleteTaskInput,CompleteTaskResult,CreateSubtaskInput,DeleteTaskInput,DeleteTaskResult,LegalTask,MasterData,MergeTaskInput,MoveDirection,QueueInput,ReorderSubtasksInput,StatisticsDetail,StatisticsResult,SubtaskCompletionState,TaskInput,TaskLog,TaskStatus,TaskUiAction,TaskView,TaskWorkEvent,TicketSnapshot,UpdateCheckResponse,UpdateProgress,WorkCalendarResult } from "./types";
 import { renderTicketPng,renderTicketRgba,warmTicketRenderer } from "./lib/ticket-image";
 import type {McpAuditState} from "./lib/mcp-audit";
+import type { ContactPauseRequest, ContactSuggestion } from "./lib/contact-association-form";
 
 let pngImageSupported=true;
 
@@ -40,9 +41,34 @@ export const api={
   },
   getTicketColors:()=>invoke<string|null>("get_ticket_colors"),
   listTasks:(view:TaskView)=>withTimeout(invoke<LegalTask[]>("list_tasks",{view}),"队列载入"),
-  saveTask:(task:TaskInput)=>invoke<LegalTask>("save_task",{task}),
+  saveTask:(task:TaskInput,pauses:ContactPauseRequest[]=[],automaticDepartments:string[]=[])=>
+    invoke<LegalTask>("save_associated_task",{task,pauses,automaticDepartments}),
+  suggestContactDepartments:(contact:string)=>invoke<ContactSuggestion>("suggest_contact_departments",{contact}),
+  setContactAssociationEnabled:(enabled:boolean)=>invoke<void>("set_contact_association_enabled",{enabled}),
+  observeContactAssociationEnabled:(callback:(enabled:boolean)=>void)=>{
+    let dispose:(()=>void)|undefined,disposed=false,eventReceived=false;
+    const subscribed = listen<boolean>("contact-association-enabled-changed",event=>{
+      eventReceived=true;
+      if(!disposed)callback(event.payload);
+    }).then(unlisten=>{if(disposed)unlisten();else dispose=unlisten;});
+    void subscribed.catch(()=>undefined).then(()=>{
+      if(disposed)return;
+      return invoke<boolean>("contact_association_enabled").then(enabled=>{
+        if(!disposed&&!eventReceived)callback(enabled);
+      });
+    }).catch(()=>undefined);
+    return()=>{disposed=true;dispose?.();};
+  },
+  onQuickAddClosed:(callback:()=>void)=>{
+    let dispose:(()=>void)|undefined,disposed=false;
+    void listen("quick-add-closed",callback).then(unlisten=>{
+      if(disposed)unlisten();else dispose=unlisten;
+    }).catch(()=>undefined);
+    return()=>{disposed=true;dispose?.();};
+  },
   setTaskTicketColor:(id:number,color:string|null)=>invoke<void>("set_task_ticket_color",{id,color}),
-  createSubtask:(input:CreateSubtaskInput)=>invoke<LegalTask>("create_subtask",{input}),
+  createSubtask:(input:CreateSubtaskInput,pauses:ContactPauseRequest[]=[],automaticDepartments:string[]=[])=>
+    invoke<LegalTask>("create_associated_subtask",{input,pauses,automaticDepartments}),
   setTaskStatus:(id:number,status:TaskStatus)=>invoke<void>("set_task_status",{id,status}),
   setTaskUrgent:(id:number,isUrgent:boolean,requester:string,reason:string)=>invoke<void>("set_task_urgent",{id,isUrgent,requester,reason}),
   moveTask:(id:number,direction:MoveDirection)=>invoke<void>("move_task",{id,direction}),

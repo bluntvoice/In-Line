@@ -1,5 +1,6 @@
 pub(crate) mod application;
 pub mod cli;
+mod contact_association_ui;
 pub mod database;
 pub mod fonts;
 pub mod install_gate;
@@ -1176,6 +1177,9 @@ fn restore_backup(
     path: String,
 ) -> Result<BackupMergeResult, String> {
     let result = db.restore_backup(path)?;
+    if let Ok(enabled) = db.association_enabled() {
+        let _ = app.emit(contact_association_ui::SETTING_EVENT, enabled);
+    }
     if let Some(enabled) = db
         .settings()?
         .get("launch_at_login")
@@ -1351,6 +1355,7 @@ pub fn run() {
     let setup_gate = host_gate.clone();
     tauri::Builder::default()
         .manage(UiScaleState(Mutex::new(1.)))
+        .manage(contact_association_ui::AssociationReceipts::default())
         .manage(recommended_font::FontManager::default())
         .register_uri_scheme_protocol("recommended-font", |context, request| {
             let root = recommended_font::root(context.app_handle()).unwrap_or_default();
@@ -1563,6 +1568,7 @@ pub fn run() {
             if window.label() == "quick-add" {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
+                    let _ = window.emit("quick-add-closed", ());
                     let _ = window.hide();
                 }
             }
@@ -1577,6 +1583,11 @@ pub fn run() {
             bootstrap,
             list_tasks,
             save_task,
+            contact_association_ui::contact_association_enabled,
+            contact_association_ui::set_contact_association_enabled,
+            contact_association_ui::suggest_contact_departments,
+            contact_association_ui::save_associated_task,
+            contact_association_ui::create_associated_subtask,
             set_task_ticket_color,
             create_subtask,
             set_task_status,

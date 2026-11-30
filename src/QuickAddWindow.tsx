@@ -17,7 +17,11 @@ export default function QuickAddWindow(){
   const history=useMemo(()=>data?[...data.queue,...data.archive].sort((a,b)=>a.updatedAt.localeCompare(b.updatedAt)):[],[data]);
   const departments=useMemo(()=>commonDepartments(history),[history]);
   const contacts=useMemo(()=>commonContacts(history),[history]);
-  const close=()=>void getCurrentWindow().hide();
+  useEffect(()=>api.onQuickAddClosed(()=>setFormSession(value=>value+1)),[]);
+  const close=()=>{
+    setFormSession(value=>value+1);
+    void getCurrentWindow().hide();
+  };
   if(!data)return <main className="quick-add-loading"><img src="/inline-mark.svg"/><strong>{error?"暂时无法载入新增页面":"正在准备新增取号…"}</strong>{error&&<><p>{error}</p><button className="button primary" onClick={()=>void load()}>重试</button></>}</main>;
   return <div className="quick-add-window"><TaskForm key={formSession} task={null} masters={data.masters??emptyMasters} commonDepartments={departments} commonContacts={contacts} onClose={close} onSaved={()=>{void load();close();}}/></div>;
 }

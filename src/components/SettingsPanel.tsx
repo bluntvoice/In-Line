@@ -5,6 +5,7 @@ import { api } from "../api";
 import type { BackupConflictItem,BackupInfo,BackupMergeResult } from "../types";
 import { backupFailureGuidance,prioritizeBackups } from "../lib/backup-ux";
 import { shortcutFromKeyboardEvent,shortcutUsageHint } from "../lib/global-shortcut";
+import { useContactAssociationEnabled } from "../lib/contact-association-hook";
 import FontSetting from "./FontSetting";
 import UIScaleSetting from "./UIScaleSetting";
 import TicketColorSetting from "./TicketColorSetting";
@@ -17,6 +18,19 @@ type BackupNotice={tone:"success"|"error";title:string;message:string;recommenda
 
 export default function SettingsPanel({backups,settings,isDatabaseEmpty,onChanged,onOpenTask,onNavigateBackupResult,notify}:{backups:BackupInfo[];settings:Record<string,string>;isDatabaseEmpty:boolean;onChanged:()=>void;onOpenTask:(id:number)=>void;onNavigateBackupResult:(view:BackupDestination)=>void;notify:(text:string)=>void}){
   const [launch,setLaunch]=useState(false);
+  const [associationEnabled,setAssociationEnabled]=useContactAssociationEnabled();
+  const [savingAssociation,setSavingAssociation]=useState(false);
+  const saveAssociationEnabled=async(enabled:boolean)=>{
+    setSavingAssociation(true);
+    try {
+      await api.setContactAssociationEnabled(enabled);
+      setAssociationEnabled(enabled);
+    } catch (error) {
+      notify("设置保存失败："+String(error));
+    } finally {
+      setSavingAssociation(false);
+    }
+  };
   const [weekStart,setWeekStart]=useState<"monday"|"sunday">(settings.week_start_day==="sunday"?"sunday":"monday");
   const [rateMode,setRateMode]=useState<"closure"|"processing">(settings.statistics_rate_mode==="closure"?"closure":"processing");
   const [shortcut,setShortcut]=useState(settings.global_shortcut??"Alt+I");
@@ -176,6 +190,14 @@ export default function SettingsPanel({backups,settings,isDatabaseEmpty,onChange
     <FloatingWindowSetting notify={notify}/>
     <div className="setting-row"><div><strong>每周起始日</strong><span>用于统计中心“本周”和“上周”的日期范围</span></div><div className="week-start-options" role="group" aria-label="每周起始日"><button type="button" className={weekStart==="monday"?"active":""} onClick={()=>void saveWeekStart("monday")}>周一</button><button type="button" className={weekStart==="sunday"?"active":""} onClick={()=>void saveWeekStart("sunday")}>周日</button></div></div>
     <div className="setting-row"><div><strong>统计比例口径</strong><span>{rateMode==="processing"?"有效处理率：有效办理事项 ÷ 周期内应处理事项":"事项办结率：已完成事项 ÷ 周期内实际处理事项"}</span></div><div className="week-start-options rate-mode-options" role="group" aria-label="统计比例口径"><button type="button" className={rateMode==="processing"?"active":""} onClick={()=>void saveRateMode("processing")}>有效处理率</button><button type="button" className={rateMode==="closure"?"active":""} onClick={()=>void saveRateMode("closure")}>事项办结率</button></div></div>
+    <div className="setting-row">
+      <div><strong id="contact-association-label">对接人智能关联</strong>
+        <span id="contact-association-description">根据历史使用习惯，选择对接人时自动填入关联的部门 / 团队。</span>
+      </div>
+      <label className="switch"><input type="checkbox" checked={associationEnabled} disabled={savingAssociation}
+        aria-labelledby="contact-association-label" aria-describedby="contact-association-description"
+        onChange={event=>void saveAssociationEnabled(event.target.checked)}/><span/></label>
+    </div>
     <div className="setting-row shortcut-setting-row"><div><strong>全局快捷新增</strong><span>直接录入自定义组合；注册成功才会保存，发生系统占用时继续使用原快捷键</span></div><div className="shortcut-editor"><label className={`shortcut-recorder ${shortcutRecording?"recording":""}`}><Keyboard size={16}/><input readOnly value={busy==="shortcut"?"正在检查…":shortcut} disabled={busy==="shortcut"} onFocus={()=>{setShortcutRecording(true);setShortcutFeedback({tone:"idle",message:"请按住 Ctrl 或 Alt，再按一个字母、数字或功能键；Esc 取消"});}} onBlur={()=>setShortcutRecording(false)} onKeyDown={captureShortcut} aria-label="录入全局快捷新增组合"/></label><button type="button" className="button secondary small" disabled={busy==="shortcut"||shortcut==="Alt+I"} onClick={()=>void saveShortcut("Alt+I")}>恢复默认</button><p className={`shortcut-feedback ${shortcutFeedback.tone}`}>{shortcutFeedback.tone==="success"?<CheckCircle2 size={14}/>:shortcutFeedback.tone==="error"?<AlertTriangle size={14}/>:<Keyboard size={14}/>}<span>{shortcutFeedback.message}</span></p></div></div>
     <div className="setting-row"><div><strong>开机自动启动</strong><span>登录 Windows 后启动 In Line</span></div><label className="switch"><input type="checkbox" checked={launch} onChange={async event=>{const value=event.target.checked;await api.setLaunchAtLogin(value);setLaunch(value);}}/><span/></label></div>
     <McpSecuritySetting notify={notify} guide={<button className="button secondary" disabled={busy==="mcp"} onClick={()=>void showMcpContent({title:"通用 MCP 接入",summary:"一份适用于 stdio MCP 客户端的接入指令，包含本机程序路径、工具清单和只读权限范围。",scenario:"首次在 Codex 等 AI 客户端接入 In Line，安装路径改变后重新配置，或排查 MCP 启动问题时使用。",usage:"复制后交给目标客户端，按其中的启动命令完成接入。"},api.mcpConnectionGuide)}><Plug size={16}/>通用接入</button>}/>

@@ -1,5 +1,6 @@
 import { Check, ChevronDown, X } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { MAX_FORM_SELECTIONS, type SelectionAction } from "../lib/contact-association-form";
 
 interface Props {
   values: string[];
@@ -7,7 +8,7 @@ interface Props {
   commonOptions?: string[];
   itemLabel?: string;
   placeholder?: string;
-  onChange: (values: string[]) => void;
+  onChange: (action: SelectionAction) => void;
   onDelete?: (value: string) => Promise<void> | void;
 }
 
@@ -38,14 +39,14 @@ export default function MultiContactInput({ values, options, commonOptions = [],
 
   const add = (value: string) => {
     const name = value.trim();
-    if (!name || selected.includes(name) || selected.length >= 10) {
+    if (!name || selected.includes(name) || selected.length >= MAX_FORM_SELECTIONS) {
       setDraft("");
       return;
     }
-    onChange([...selected, name]);
+    onChange({ kind: "add", name });
     setDraft("");
   };
-  const remove = (value: string) => onChange(selected.filter(item => item !== value));
+  const remove = (name: string) => onChange({ kind: "remove", name });
   const deleteOption = async (value: string) => {
     if (!onDelete || deleting) return;
     setDeleting(value);

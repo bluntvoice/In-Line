@@ -73,7 +73,7 @@ fn seed(db: &Database, prefix: &str, count: usize, departments: &[&str]) -> Vec<
 }
 
 fn gui_create(db: &Database, title: &str, departments: &[&str]) -> LegalTask {
-    db.save_gui_association_task(input(title, departments), &[])
+    db.save_gui_association_task(input(title, departments), &[], &[])
         .unwrap()
 }
 
@@ -102,7 +102,7 @@ fn pause(db: &Database, original: &LegalTask, removed: &str, remaining: &[&str])
     let intent = suggest_intent(db, removed);
     let mut edit = input(&original.title, remaining);
     edit.id = Some(original.id);
-    db.save_gui_association_task(edit, &[intent]).unwrap();
+    db.save_gui_association_task(edit, &[intent], &[]).unwrap();
 }
 
 fn evidence(db: &Database, department: &str) -> Vec<i64> {
@@ -242,7 +242,7 @@ fn f4_pause_needs_real_gui_creations_and_revalidates_actual_evidence() {
     seed(&db, "命令行已有组合", 2, &[SEA, AIR]);
     let mut edited = input("校订协议标题", &[SEA, AIR]);
     edited.id = Some(tasks[1].id);
-    db.save_gui_association_task(edited, &[]).unwrap();
+    db.save_gui_association_task(edited, &[], &[]).unwrap();
     assert!(evidence(&db, SEA).is_empty());
     gui_create(&db, "海路供应商核查", &[SEA, AIR]);
     gui_create(&db, "海路承运合同复核", &[SEA, AIR]);
@@ -261,7 +261,7 @@ fn f4_pause_needs_real_gui_creations_and_revalidates_actual_evidence() {
 
     let mut changed = input(&match_two.title, &[AIR]);
     changed.id = Some(match_two.id);
-    db.save_gui_association_task(changed, &[]).unwrap();
+    db.save_gui_association_task(changed, &[], &[]).unwrap();
     assert_eq!(suggest(&db), [AIR]);
     assert_eq!(evidence(&db, SEA).last(), Some(&match_three.id));
     db.soft_delete(break_row.id).unwrap();
@@ -276,7 +276,7 @@ fn f4_transaction_failure_preserves_items_and_pause_state() {
     seed(&db, "备选协议", 5, &[SEA]);
     let pause = suggest_intent(&db, SEA);
     assert!(db
-        .save_gui_association_task(input("", &[SEA]), std::slice::from_ref(&pause))
+        .save_gui_association_task(input("", &[SEA]), std::slice::from_ref(&pause), &[])
         .is_err());
     let error = db
         .with_transaction::<()>(|tx| {
@@ -336,7 +336,7 @@ fn f4_reset_and_private_switch_survive_reopen_and_reject_stale_pauses() {
     db.add_master(DEPARTMENT.into(), SEA.into()).unwrap();
     let mut edit = input(&tasks[0].title, &[SEA, AIR]);
     edit.id = Some(tasks[0].id);
-    db.save_gui_association_task(edit, &[stale]).unwrap();
+    db.save_gui_association_task(edit, &[stale], &[]).unwrap();
     assert_eq!(suggest(&db), [AIR]);
     seed(&db, "重新添加后海运学习", 9, &[SEA, AIR]);
     assert_eq!(suggest(&db), [SEA, AIR]);
@@ -370,7 +370,7 @@ fn f4_gui_subtasks_create_recovery_evidence_with_legacy_inheritance() {
             "enqueueToday": false
         }))
         .unwrap();
-        db.create_gui_association_subtask(child, &[]).unwrap();
+        db.create_gui_association_subtask(child, &[], &[]).unwrap();
     }
     assert_eq!(evidence(&db, SEA).len(), 3);
     assert_eq!(suggest(&db), [SEA]);
@@ -618,4 +618,24 @@ fn f4_committed_pause_survives_process_exit_with_incomplete_transaction() {
     assert!(suggest(&db).is_empty());
     assert!(evidence(&db, SEA).is_empty());
     db.with_conn(Database::check_integrity).unwrap();
+}
+
+#[test]
+fn f4_gui_save_cannot_reactivate_a_removed_automatic_department() {
+    let tmp = Workspace::new();
+    let db = tmp.open();
+    seed(&db, "已有合成组合", 5, &[SEA, AIR]);
+    db.delete_master(DEPARTMENT.into(), SEA.into()).unwrap();
+    let saved = db
+        .save_gui_association_task(input("含待复核自动部门", &[AIR, SEA]), &[], &[SEA.into()])
+        .unwrap();
+    assert_eq!(saved.departments, [AIR]);
+    assert!(!db.masters().unwrap().departments.contains(&SEA.into()));
+    assert!(db
+        .save_gui_association_task(input("只剩停用自动部门", &[SEA]), &[], &[SEA.into()])
+        .is_err());
+    let manually_selected = db
+        .save_gui_association_task(input("用户明确手动选择", &[SEA]), &[], &[])
+        .unwrap();
+    assert_eq!(manually_selected.departments, [SEA]);
 }

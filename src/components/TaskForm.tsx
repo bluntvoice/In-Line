@@ -4,6 +4,7 @@ import type { LegalTask, MasterData, Priority, TaskInput, TaskStatus, Workload }
 import { api } from "../api";
 import { dateOnly, isDeferredStatus } from "../lib/task-utils";
 import { scheduleConfirmation,validatePlannedDate } from "../lib/scheduling";
+import { useContactAssociationForm } from "../lib/contact-association-hook";
 import ComboInput from "./ComboInput";
 import DeadlinePicker from "./DeadlinePicker";
 import MultiContactInput from "./MultiContactInput";
@@ -67,6 +68,8 @@ function toInput(task: LegalTask | null, defaultTaskType: string): TaskInput {
 
 export default function TaskForm({ task, masters, commonDepartments, commonContacts, onClose, onSaved, onCompleteRequested }: Props) {
   const [form, setForm] = useState<TaskInput>(() => toInput(task, masters.taskTypes[0] ?? ""));
+  const association = useContactAssociationForm(form.contacts, form.departments, task ? "original" : "manual");
+  const close = () => { association.cancel(); onClose(); };
   const [localMasters, setLocalMasters] = useState(masters);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -94,6 +97,7 @@ export default function TaskForm({ task, masters, commonDepartments, commonConta
     setError("");
     try {
       setLocalMasters(await api.deleteMaster(kind, name));
+      if (kind !== "task_type") association.removeOption(kind, name);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
     }
@@ -115,20 +119,30 @@ export default function TaskForm({ task, masters, commonDepartments, commonConta
     if(planError){setError(planError);return;}
     const confirmation=task?scheduleConfirmation(task,effectiveForm,dateOnly(),forcePlan):null;
     if(confirmation&&!window.confirm(confirmation))return;
-    const submitted={...effectiveForm,confirmScheduleChange:Boolean(confirmation)};
+    const selection = association.beginSave();
+    if (!selection) return;
+    const submitted = {
+      ...effectiveForm,
+      confirmScheduleChange: Boolean(confirmation),
+      contacts: selection.contacts,
+      contact: selection.contacts.join("、"),
+      departments: selection.departments,
+      department: selection.departments.join("、"),
+    };
     setSaving(true);
     setError("");
     try {
       if (!confirmation && task && form.status === "completed" && task.status !== "completed" && onCompleteRequested) {
-        const saved = await api.saveTask({ ...submitted, status: task.status });
+        const saved = await api.saveTask({ ...submitted, status: task.status }, selection.pauses, selection.automaticDepartments);
         await onCompleteRequested(saved);
       } else {
-        await api.saveTask(submitted);
+        await api.saveTask(submitted, selection.pauses, selection.automaticDepartments);
       }
       onSaved();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
     } finally {
+      association.finishSave();
       setSaving(false);
     }
   };
@@ -142,11 +156,11 @@ export default function TaskForm({ task, masters, commonDepartments, commonConta
   };
 
   return (
-    <div className="modal-layer" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
+    <div className="modal-layer" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && close()}>
       <section className="task-form-panel" role="dialog" aria-modal="true" aria-labelledby="task-form-title">
         <header className="form-header">
           <div><span className="form-kicker">事项登记</span><h2 id="task-form-title">{title}</h2></div>
-          <button className="icon-button" onClick={onClose} aria-label="关闭"><X size={18} /></button>
+          <button className="icon-button" onClick={close} aria-label="关闭"><X size={18} /></button>
         </header>
 
         <form onSubmit={submit} onKeyDown={enterToSave}>
@@ -154,14 +168,14 @@ export default function TaskForm({ task, masters, commonDepartments, commonConta
           <div className="form-grid">
             <label className="paired-control-field">
               <span>部门 / 团队 *</span>
-              <MultiContactInput values={form.departments} options={localMasters.departments} commonOptions={quickDepartments} itemLabel="部门 / 团队" placeholder="输入或选择部门 / 团队"
-                onChange={(departments) => setForm(current => ({ ...current, departments, department: departments.join("、") }))}
-                onDelete={(value) => removeMaster("department", value)} />
+              <MultiContactInput values={association.departments} options={localMasters.departments} commonOptions={quickDepartments} itemLabel="部门 / 团队" placeholder="输入或选择部门 / 团队"
+                onChange={association.changeDepartment} onDelete={(value) => removeMaster("department", value)} />
+              {association.automaticDepartments.length > 0 && <small className="contact-association-hint" role="status">已根据历史使用习惯自动填入</small>}
             </label>
             <label className="paired-control-field">
               <span>对接人 *</span>
-              <MultiContactInput values={form.contacts} options={localMasters.contacts} commonOptions={quickContacts}
-                onChange={(contacts) => setForm(current => ({ ...current, contacts, contact: contacts.join("、") }))}
+              <MultiContactInput values={association.contacts} options={localMasters.contacts} commonOptions={quickContacts}
+                onChange={association.changeContact}
                 onDelete={(value) => removeMaster("contact", value)} />
             </label>
             <label className="paired-control-field">
@@ -212,7 +226,7 @@ export default function TaskForm({ task, masters, commonDepartments, commonConta
           </div>
           <footer className="form-actions">
             <span className="keyboard-hint">Tab 依次填写 · 时间选择后请点“确认”</span>
-            <div><button type="button" className="button secondary" onClick={onClose}>取消</button><button className="button primary" disabled={saving}><Check size={16} />{saving ? "保存中" : task ? "保存修改" : "保存并取号"}</button></div>
+            <div><button type="button" className="button secondary" onClick={close}>取消</button><button className="button primary" disabled={saving}><Check size={16} />{saving ? "保存中" : task ? "保存修改" : "保存并取号"}</button></div>
           </footer>
         </form>
       </section>

@@ -548,19 +548,31 @@ fn pause_on(connection: &Connection, intent: &PauseIntent) -> Result<(), String>
     store_pause(connection, contact, department, &token)
 }
 
+fn remove_unavailable_automatic_departments(
+    connection: &Connection,
+    departments: &mut Vec<String>,
+    automatic: &[String],
+) -> Result<bool, String> {
+    let mut unavailable = HashSet::new();
+    for name in automatic {
+        if !learning::option_is_active(connection, DEPARTMENT, name)? {
+            unavailable.insert(name);
+        }
+    }
+    let previous_count = departments.len();
+    departments.retain(|name| !unavailable.contains(name));
+    Ok(previous_count != departments.len())
+}
+
 impl Database {
-    // The dedicated Tauri commands are registered in the next stage.
-    #[allow(dead_code)]
     pub(crate) fn association_enabled(&self) -> Result<bool, String> {
         self.with_conn(enabled_on)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn set_association_enabled(&self, enabled: bool) -> Result<(), String> {
         self.with_conn(|connection| set_enabled_on(connection, enabled))
     }
 
-    #[allow(dead_code)]
     pub(crate) fn department_suggestions(&self, contact: &str) -> Result<Vec<Suggestion>, String> {
         if contact.trim().is_empty() || contact.chars().count() > 100 {
             return Ok(Vec::new());
@@ -568,13 +580,20 @@ impl Database {
         self.with_conn(|connection| suggestions_on(connection, contact.trim()))
     }
 
-    #[allow(dead_code)]
     pub(crate) fn save_gui_association_task(
         &self,
-        input: TaskInput,
+        mut input: TaskInput,
         pauses: &[PauseIntent],
+        automatic: &[String],
     ) -> Result<LegalTask, String> {
         self.with_transaction(|connection| {
+            if remove_unavailable_automatic_departments(
+                connection,
+                &mut input.departments,
+                automatic,
+            )? {
+                input.department = input.departments.join("、");
+            }
             let new = input.id.is_none();
             let task = save_task_on(connection, input)?;
             if new {
@@ -587,13 +606,16 @@ impl Database {
         })
     }
 
-    #[allow(dead_code)]
     pub(crate) fn create_gui_association_subtask(
         &self,
-        input: CreateSubtaskInput,
+        mut input: CreateSubtaskInput,
         pauses: &[PauseIntent],
+        automatic: &[String],
     ) -> Result<LegalTask, String> {
         self.with_transaction(|connection| {
+            if let Some(departments) = &mut input.departments {
+                remove_unavailable_automatic_departments(connection, departments, automatic)?;
+            }
             let task = create_subtask_on_domain(connection, input)?;
             record_creation(connection, &task, true)?;
             for pause in pauses {

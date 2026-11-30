@@ -162,6 +162,46 @@ if (${JSON.stringify(mode)} === "history") {
     queue.push(reopened);
   };
 }
+
+specific.observeContactAssociationEnabled=callback=>{callback(true);return()=>{}};
+specific.onQuickAddClosed=()=>()=>{};
+if (${mode === "f4-association"}) {
+  const depts=["海运业务部","空运业务部","风控部","海外事业部"];
+  const contacts=["张三","李四","王五","赵六"];
+  const enabledCallbacks=new Set();
+  let enabled=true;
+  Object.assign(queue[0], {
+    title:"跨境货运代理协议审核", department:"海外事业部", departments:["海外事业部"],
+    contact:"王五", contacts:["王五"],
+  });
+  const bootstrap=specific.bootstrap;
+  specific.bootstrap=async()=>({
+    ...(await bootstrap()),
+    masters:{departments:depts,contacts,taskTypes:["合同审查"]},
+  });
+  specific.observeContactAssociationEnabled=callback=>{
+    enabledCallbacks.add(callback);callback(enabled);return()=>enabledCallbacks.delete(callback);
+  };
+  specific.setContactAssociationEnabled=async value=>{
+    enabled=value;enabledCallbacks.forEach(callback=>callback(value));
+  };
+  specific.suggestContactDepartments=async contact=>{
+    window.__inlineCalls.push(["f4-lookup",contact]);
+    if(window.__f4Hold===contact)await new Promise(resolve=>window.__f4Release=resolve);
+    if(contact==="赵六")throw new Error("隔离查询失败");
+    const departments=enabled?({"张三":["海运业务部","空运业务部"],"李四":["海运业务部"],"王五":[]}[contact]??[]):[];
+    return {receipt:departments.length?contact:null,departments};
+  };
+  specific.saveTask=async(...payload)=>{
+    window.__inlineCalls.push(["f4-save",...payload]);
+    if(window.__f4FailSave)throw new Error("模拟保存失败");
+    return queue[0];
+  };
+  specific.createSubtask=async(...payload)=>{
+    window.__inlineCalls.push(["f4-subtask",...payload]);
+    return {...queue[0],id:99,permanentNumber:"IL-99"};
+  };
+}
 export const api=new Proxy(specific,{get:(target,key)=>target[key]??(async(...args)=>{window.__inlineCalls.push([key,...args]);return []})});
 `;
 const dialogStub="\0inline-statistics-dialog-stub";
@@ -186,7 +226,7 @@ const browser = await chromium.launch({ headless: true, executablePath: process.
 const errors = [];
 try {
   const mainContext = await browser.newContext({ viewport: { width: 1440, height: 900 }, timezoneId: "Asia/Shanghai" });
-  if(periods||mode==="trend"||mode==="timeline"||mode==="backup-restore"){
+  if(periods||mode==="trend"||mode==="timeline"||mode==="backup-restore"||mode==="f4-association"){
     const localOrigin=new URL(server.resolvedUrls.local[0]).origin;
     await mainContext.route("**/*",route=>new URL(route.request().url()).origin===localOrigin?route.continue():route.abort());
   }
@@ -199,6 +239,132 @@ try {
   }
   await page.goto(server.resolvedUrls.local[0],{waitUntil:"domcontentloaded",timeout:45000});
   await page.locator(".task-table tbody tr").first().waitFor();
+
+  if (mode === "f4-association") {
+    const form = page.locator(".task-form-panel");
+    const quickOpen = async () => {
+      await page.locator(".new-ticket").click();
+      await form.waitFor();
+    };
+    const select = async (panel, index, value) => {
+      const input = panel.locator(".multi-contact input").nth(index);
+      await input.fill(value);
+      await input.press("Enter");
+    };
+    const removed = (panel, field, value) => panel.getByRole("button", { name: `移除${field}“${value}”`, exact: true });
+    const chip = (panel, value) => panel.locator(".contact-chip").filter({ hasText: value });
+    const f4Calls = () => page.evaluate(() => window.__inlineCalls.filter(call => call[0].startsWith("f4-")));
+    const hint = form.getByText("已根据历史使用习惯自动填入", { exact: true });
+    const close = () => form.getByRole("button", { name: "关闭", exact: true }).click();
+    const submit = () => form.locator(".form-actions .primary").click();
+
+    await quickOpen();
+    assert.equal((await f4Calls()).length, 0);
+    await select(form, 0, "风控部");
+    await select(form, 1, "张三");
+    await hint.waitFor();
+    await select(form, 1, "李四");
+    await page.waitForFunction(() => window.__inlineCalls.some(call => call[0] === "f4-lookup" && call[1] === "李四"));
+    assert.equal(await chip(form, "海运业务部").count(), 1);
+    await removed(form, "对接人", "张三").click();
+    await chip(form, "空运业务部").waitFor({ state: "hidden" });
+    await chip(form, "海运业务部").waitFor();
+    await removed(form, "部门 / 团队", "海运业务部").click();
+    await select(form, 0, "海运业务部");
+    await form.getByPlaceholder("一句话说明要处理的事项").fill("供应商资质核查");
+    await page.evaluate(() => window.__f4FailSave=true);
+    await submit();
+    await form.getByText("模拟保存失败").waitFor();
+    await page.evaluate(() => window.__f4FailSave=false);
+    await submit();
+    await form.waitFor({ state: "hidden" });
+    let save = (await f4Calls()).filter(call => call[0]==="f4-save").at(-1);
+    assert.deepEqual(save[1].departments, ["风控部","海运业务部"]);
+    assert.deepEqual(save[2], [{ receipt:"李四",department:"海运业务部" }]);
+    assert.deepEqual(save[3], []);
+
+    await quickOpen();
+    const tomorrow = await page.evaluate(() => {
+      const day = new Date();
+      day.setDate(day.getDate()+1);
+      return [day.getFullYear(),String(day.getMonth()+1).padStart(2,"0"),String(day.getDate()).padStart(2,"0")].join("-");
+    });
+    await form.locator('input[type="date"]').first().fill(tomorrow);
+    await select(form, 1, "张三");
+    await hint.waitFor();
+    await form.getByPlaceholder("一句话说明要处理的事项").fill("未来事项合同复核");
+    await submit();
+    await form.waitFor({ state: "hidden" });
+    save = (await f4Calls()).filter(call => call[0]==="f4-save").at(-1);
+    assert.equal(save[1].plannedDate, tomorrow);
+    assert.deepEqual(save[1].departments, ["海运业务部","空运业务部"]);
+
+    await page.getByText("跨境货运代理协议审核", { exact: true }).click();
+    await page.getByRole("button", { name:"编辑", exact:true }).click();
+    await form.waitFor();
+    const beforeEdit = (await f4Calls()).length;
+    await chip(form, "海外事业部").waitFor();
+    assert.equal(await hint.count(), 0);
+    assert.equal((await f4Calls()).length, beforeEdit);
+    await select(form, 1, "张三");
+    await hint.waitFor();
+    await removed(form, "对接人", "张三").click();
+    await chip(form, "海运业务部").waitFor({ state: "hidden" });
+    await chip(form, "海外事业部").waitFor();
+    await close();
+
+    await page.getByRole("button", { name:"添加子任务", exact:true }).click();
+    const sub = page.getByRole("dialog", { name:"添加子任务", exact:true });
+    await sub.getByRole("button", { name:/更多设置/ }).click();
+    await chip(sub, "海外事业部").waitFor();
+    assert.equal(await sub.getByText("已根据历史使用习惯自动填入", { exact:true }).count(), 0);
+    await select(sub, 1, "李四");
+    await chip(sub, "海运业务部").waitFor();
+    await removed(sub, "对接人", "王五").click();
+    await chip(sub, "海外事业部").waitFor();
+    await sub.getByPlaceholder("一句话说明要处理的子任务").fill("核对运输资质");
+    await sub.locator(".form-actions .primary").click();
+    await sub.waitFor({ state:"hidden" });
+    const child = (await f4Calls()).find(call=>call[0]==="f4-subtask");
+    assert.deepEqual(child[1].departments,["海外事业部","海运业务部"]);
+
+    await quickOpen();
+    await page.evaluate(()=>window.__f4Hold="张三");
+    await select(form,1,"张三");
+    await page.waitForFunction(()=>window.__f4Release);
+    await removed(form,"对接人","张三").click();
+    await page.evaluate(()=>{window.__f4Hold=null;window.__f4Release();});
+    await select(form,1,"赵六");
+    await select(form,0,"风控部");
+    assert.equal(await chip(form,"海运业务部").count(),0);
+    await chip(form,"风控部").waitFor();
+    await close();
+
+    await page.getByRole("button",{name:"软件设置",exact:true}).click();
+    const toggle=page.getByRole("checkbox",{name:"对接人智能关联"});
+    await toggle.uncheck();
+    await quickOpen();
+    const count=(await f4Calls()).length;
+    await select(form,1,"张三");
+    await chip(form,"张三").waitFor();
+    assert.equal((await f4Calls()).length,count);
+    assert.equal(await hint.count(),0);
+    await close();
+    await toggle.check();
+
+    const quick=await mainContext.newPage();
+    quick.on("pageerror",error=>errors.push(error.message));
+    await quick.goto(server.resolvedUrls.local[0]+"#/quick-add");
+    const popup=quick.locator(".task-form-panel");
+    await popup.waitFor();
+    await select(popup,1,"张三");
+    await chip(popup,"海运业务部").waitFor();
+    if(process.env.INLINE_F4_BROWSER_SCREENSHOT){
+      await quick.screenshot({path:process.env.INLINE_F4_BROWSER_SCREENSHOT,fullPage:true});
+    }
+    await quick.close();
+    console.log("PASS F4 browser: create, future, edit, child and quick-add; sources, suppression, save retry, delayed responses, setting switch");
+  }
   if (mode==="backup-restore") {
     await page.getByRole("button",{name:"软件设置",exact:true}).click();
     const restore=page.getByRole("button",{name:"恢复数据",exact:true});

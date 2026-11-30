@@ -116,6 +116,7 @@ html,body,#root{background:transparent!important}
 .combo-order-actions button{display:grid;place-items:center;width:25px;height:28px;padding:0;border:0;border-radius:5px;background:transparent;color:#607086}
 .combo-order-actions button:hover:not(:disabled){background:#d8e8f7;color:#0b3a82}
 .multi-contact{position:relative;display:grid;gap:5px;min-width:0}
+.contact-association-hint{color:#526173;font-weight:400;line-height:1.4}
 .multi-contact-control{display:flex;align-items:center;flex-wrap:wrap;gap:5px;min-height:38px;padding:4px 38px 4px 7px;border:1px solid #cfd8e5;border-radius:8px;background:#fff;cursor:text}
 .multi-contact-control:focus-within{border-color:#0b3a82;box-shadow:0 0 0 3px #0b3a8214}
 .form-grid .multi-contact-control input{width:92px;min-width:72px;min-height:27px;flex:1;padding:2px 3px;border:0;border-radius:0;box-shadow:none}
