@@ -45,7 +45,7 @@
 - GUI 由 `Database` wrappers 和 `application::complete_in_transaction` 进入共享层。MCP 经 `mcp_transaction → mutate_on → mutate_with → execute_action/mcp_complex::execute`，批次经 `mcp_batch.rs::run` 逐项调用。CLI 普通写走现有 IPC，私有子任务和组完成也调用共享领域。沿 `database/domain.rs` 及实际调度入口传递关联，覆盖创建、编辑、状态、加急、办理、调度、移入/移出回收、归档和合并。沿用入口现有鉴权及事务。
 - `activate_due_scheduled` 批量到期扫描中的每项独立关联。手动提前、改期、恢复或办理触发的嵌套写入属于该事项主动作。保留原计划日、实际执行时点和号段变更原文。单纯调序、配色等现有无需业务日志的动作不补造日志。
 - 关联与 `log_type`、`content`、原时间随首次 `INSERT` 写入。禁止使用全事务水位去标记批次内多个业务动作或事后 UPDATE 类型。`mcp_changes` 对每次真实 INSERT/UPDATE/DELETE 生成增量事件；分组本身不能额外写两次。
-- `get_logs` 返回 GUI `TaskLog` 的可选 `operationId`，按现有逆序显示并以记录 ID 处理同时间。前端可复用 `taskTimelineEntries` 及键盘可操作的 `details`，按当前事项和来源操作标识归组。保留展开原条文字和时间，缩短仅限已知类型，未知或无可靠标识的历史独立显示。备注独立、原字、保留编辑删除。事项中的业务 audit 提示也逐条显示。切换事项时使过期日志响应失效。
+- `get_logs` 返回 GUI `TaskLog` 的可选 `operationId`，按现有逆序显示并以记录 ID 处理同时间。阶段 4-R2 按用户决定，仅展示每组简化内容及现有时间，移除原始记录展开入口。前端复用 `taskTimelineEntries`，按当前事项和来源操作标识归组。原始记录的文字及时间保存在数据库，已知类型参与归组，未知或无可靠标识的历史独立显示。备注独立、原字、保留编辑删除。事项中的业务 audit 提示也逐条显示。切换事项时使过期日志响应失效。
 
 ### 迁移、兼容与回退
 

@@ -21,13 +21,14 @@ describe("task timeline", () => {
       makeLog(3, "queue", "退出 2026-11-24 队列：09"),
       makeLog(2, "work", "本轮已完成，事项整体结束", "operation-1", 2)
     ];
+    const storedLogs = structuredClone(logs);
     const rows = taskTimelineEntries(logs);
     expect(rows.map(row => row.log.id)).toEqual([10, 9, 8, 5, 4, 3, 2]);
-    expect(rows[0].records.map(log => log.id)).toEqual([10, 7]);
     expect(rows[1].text).toBe("保留 pending 原文");
-    expect(rows[2].records.map(log => log.id)).toEqual([8, 6]);
     expect(rows[4].text).toBe("状态变更为：已处理");
     expect(rows[5].text).toBe(logs[7].content);
+    expect(rows[0].text).toBe(rows[2].text);
+    expect(logs).toEqual(storedLogs);
   });
 
   it("uses the queue number and distinguishes requeue, reopen and restore", () => {
@@ -39,8 +40,7 @@ describe("task timeline", () => {
     expect(rows.map(row => row.text)).toEqual([
       "重新加入待办队列：10", "重新开启并加入待办队列：09", "已从回收站恢复，加入待办队列：08"
     ]);
-    expect(rows[0].records).toEqual([queued]);
-    expect(rows[2].records).toEqual([restored, restoredQueue]);
+    expect(rows.map(row => row.log.id)).toEqual([8, 7, 6]);
   });
 
   it("selects the actual business outcome for grouped status, completion and subtask creation", () => {
@@ -66,8 +66,8 @@ describe("task timeline", () => {
       {...makeLog(2, "queue", "原始历史"), operationId: "timeline:v2:bad:1"},
     ]);
     expect(rows.map(row => row.log.id)).toEqual([5, 4, 2]);
-    expect(rows[0].records.map(log => log.id)).toEqual([5, 3]);
+    expect(rows[0].text).toBe("办理");
     expect(rows[1].text).toBe("pending");
-    expect(rows[2].records).toEqual([]);
+    expect(rows[2].text).toBe("原始历史");
   });
 });

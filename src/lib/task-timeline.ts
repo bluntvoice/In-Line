@@ -1,7 +1,7 @@
 import type { TaskLog, TaskStatus } from "../types";
 import { isDeferredStatus, localizeStatusText } from "./task-utils";
 
-type TimelineEntry = { log: TaskLog; records: TaskLog[]; text: string };
+type TimelineEntry = { log: TaskLog; text: string };
 
 const automaticTypes = new Set([
   "created", "updated", "queue", "status", "urgent", "work", "archived", "deleted", "merged",
@@ -39,11 +39,11 @@ function operationText(records: TaskLog[]) {
 }
 
 export function taskTimelineEntries(logs: TaskLog[]): TimelineEntry[] {
-  const entries: TimelineEntry[] = [];
+  const entries: { log: TaskLog; records: TaskLog[] }[] = [];
   const operations = new Map<string, TaskLog[]>();
   for (const log of logs) {
     if (!log.operationId || !operationPattern.test(log.operationId) || !automaticTypes.has(log.logType)) {
-      entries.push({ log, records: [], text: timelineLogText(log) });
+      entries.push({ log, records: [] });
       continue;
     }
 
@@ -54,14 +54,12 @@ export function taskTimelineEntries(logs: TaskLog[]): TimelineEntry[] {
     } else {
       const records = [log];
       operations.set(key, records);
-      entries.push({ log, records, text: "" });
+      entries.push({ log, records });
     }
   }
 
-  return entries.map(entry => {
-    if (!entry.records.length) return entry;
-    const text = operationText(entry.records);
-    const expanded = entry.records.length > 1 || text !== timelineLogText(entry.log);
-    return { ...entry, text, records: expanded ? entry.records : [] };
-  });
+  return entries.map(({ log, records }) => ({
+    log,
+    text: records.length ? operationText(records) : timelineLogText(log)
+  }));
 }
