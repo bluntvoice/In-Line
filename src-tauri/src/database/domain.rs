@@ -329,7 +329,16 @@ pub(super) fn save_task_on(
             bump_master_use(&transaction, "contact", &contact)?;
         }
     }
-    get_task_on(connection, id)
+    let task = get_task_on(connection, id)?;
+    if previous_task.as_ref().is_none_or(|previous| {
+        previous.contacts != task.contacts || previous.departments != task.departments
+    }) {
+        contact_state::refresh_task(connection, &task)?;
+    }
+    if input.id.is_none() {
+        contact_state::record_creation(connection, &task, false)?;
+    }
+    Ok(task)
 }
 pub(crate) fn set_status_on(
     connection: &Connection,
@@ -783,7 +792,10 @@ pub(super) fn create_subtask_on_domain(
         ensure_master(transaction, "contact", contact)?;
         bump_master_use(transaction, "contact", contact)?;
     }
-    get_task_on(transaction, id)
+    let task = get_task_on(transaction, id)?;
+    contact_state::refresh_task(transaction, &task)?;
+    contact_state::record_creation(transaction, &task, false)?;
+    Ok(task)
 }
 
 pub(super) fn set_parent_task_on_domain(
@@ -1072,7 +1084,8 @@ pub(super) fn restore_on_domain(connection: &Connection, id: i64) -> Result<(), 
         "从回收站恢复",
         true,
     )?;
-    add_log(tx, id, "restored", "事项已恢复并加入今日队列")
+    add_log(tx, id, "restored", "事项已恢复并加入今日队列")?;
+    contact_state::refresh_task(tx, &get_task_on(tx, id)?)
 }
 
 pub(super) fn enqueue_task_on_domain(

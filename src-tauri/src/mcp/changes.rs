@@ -100,7 +100,10 @@ mod tests {
             .execute(&mut queries, &db, "fixture", &auth, execute_args(None))
             .unwrap();
         assert_eq!(refreshed["phase"], "fullSync");
-        assert_eq!(refreshed["meta"]["dataVersion"]["schemaVersion"], 15);
+        assert_eq!(
+            refreshed["meta"]["dataVersion"]["schemaVersion"],
+            crate::database::DATABASE_SCHEMA_VERSION
+        );
         drop(db);
         std::fs::remove_dir_all(root).unwrap();
     }

@@ -381,7 +381,7 @@ fn timeline_v14_migration_backs_up_and_keeps_a_failed_ddl_atomic() {
     let upgraded = Database::open_root(root.clone()).unwrap();
     upgraded
         .with_conn(|conn| {
-            assert_eq!(Database::schema_version(conn)?, 15);
+            assert_eq!(Database::schema_version(conn)?, DATABASE_SCHEMA_VERSION);
             assert_eq!(snapshot(conn), before);
             Database::check_integrity(conn)
         })

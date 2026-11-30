@@ -1,8 +1,8 @@
 use crate::models::*;
 #[cfg(windows)]
 mod cli;
-#[allow(dead_code, reason = "F4 production database wiring follows in stage 2")]
 mod contact_association;
+pub(crate) mod contact_state;
 pub(crate) mod domain;
 #[cfg(windows)]
 mod mcp_artifacts;
@@ -45,7 +45,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-pub const DATABASE_SCHEMA_VERSION: i64 = 15;
+pub const DATABASE_SCHEMA_VERSION: i64 = 16;
 
 const SELECT_TASK: &str = "SELECT tasks.id, permanent_number, daily_sequence, ticket_date, department, contact, task_type, title, details, status, priority, workload, is_urgent, urgent_requester, urgent_reason, requested_deadline, internal_notes, created_at, updated_at, started_at, completed_at, archived_at, deleted_at, custom_sort_order, requested_deadline_label,
     (SELECT count(*) FROM task_work_events work WHERE work.task_id=tasks.id AND work.voided_at IS NULL),
@@ -580,6 +580,12 @@ impl Database {
             }
             transaction
                 .execute_batch("DELETE FROM schema_meta; INSERT INTO schema_meta VALUES(15);")
+                .map_err(display_error)?;
+        }
+        if version < 16 {
+            contact_state::migrate(&transaction)?;
+            transaction
+                .execute_batch("DELETE FROM schema_meta; INSERT INTO schema_meta VALUES(16);")
                 .map_err(display_error)?;
         }
         let count: i64 = transaction
@@ -1323,6 +1329,7 @@ fn soft_delete_task_on(connection: &Connection, id: i64, reason: &str) -> Result
     clear_urgent_on(connection, id, reason)?;
     close_active_queue(connection, id, reason)?;
     add_log(connection, id, "deleted", "事项移入回收站")?;
+    contact_state::refresh_task(connection, &get_task_on(connection, id)?)?;
     Ok(true)
 }
 
@@ -1578,7 +1585,8 @@ impl Database {
                     "该重复事项已合并至 {}《{}》",
                     target.permanent_number, target.title
                 ),
-            )
+            )?;
+            contact_state::record_merge(tx, source.id, target.id)
         })
     }
     pub fn resolve_import_conflict(&self, id: i64) -> Result<(), String> {
@@ -2689,13 +2697,18 @@ impl Database {
         if name.trim().is_empty() || name.chars().count() > 100 {
             return Err("选项名称无效".into());
         }
-        self.with_conn(|connection| {
+        self.with_transaction(|connection| {
+            let reset = matches!(kind.as_str(), "department" | "contact")
+                && contact_association::option_is_active(connection, &kind, name.trim())?;
             connection
                 .execute(
                     "UPDATE master_values SET is_active=0 WHERE kind=? AND name=?",
                     params![kind, name.trim()],
                 )
                 .map_err(display_error)?;
+            if reset {
+                contact_state::reset_name(connection, &kind, name.trim())?;
+            }
             Ok(())
         })?;
         self.masters()
@@ -3054,6 +3067,7 @@ impl Database {
         let staged = self.backup_dir.join(format!(".merge-source-{nonce}.tmp"));
         fs::copy(&selected, &staged).map_err(display_error)?;
         let merge_result = (|| -> Result<BackupMergeResult, String> {
+            let snapshot = contact_state::snapshot_identity(&staged)?;
             let mut source = Self::connect(&staged)?;
             Self::migrate(&mut source)?;
             let mut source_tasks = load_all_tasks(&source)?;
@@ -3079,6 +3093,7 @@ impl Database {
                 .map_err(|_| "数据库正忙，请稍后重试".to_string())?;
             let connection = guard.as_mut().ok_or("数据库尚未打开")?;
             let transaction = connection.transaction().map_err(display_error)?;
+            let pristine = contact_state::is_pristine(&transaction)?;
             let mut result = BackupMergeResult {
                 added_tasks: 0,
                 merged_tasks: 0,
@@ -3203,6 +3218,14 @@ impl Database {
             )?;
             merge_master_values(&source, &transaction)?;
             deduplicate_task_types(&transaction)?;
+            contact_state::apply_restore(
+                &source,
+                &transaction,
+                &snapshot,
+                pristine,
+                &imported_task_ids,
+                &inserted_task_ids,
+            )?;
             result.applied_settings = merge_settings(&source, &transaction)?;
             transaction.commit().map_err(display_error)?;
             Ok(result)
@@ -4310,7 +4333,10 @@ mod tests {
         assert_eq!(current.permanent_number, original.permanent_number);
         assert_eq!(current.updated_at, original.updated_at);
         assert_eq!(current.ticket_color, None);
-        assert_eq!(db.with_conn(Database::schema_version).unwrap(), 15);
+        assert_eq!(
+            db.with_conn(Database::schema_version).unwrap(),
+            DATABASE_SCHEMA_VERSION
+        );
         let backups = db.list_backups().unwrap();
         let before = backups
             .iter()
@@ -4984,7 +5010,10 @@ mod tests {
         db.with_conn(|conn|conn.execute_batch("DROP INDEX idx_scheduled_due; DROP TABLE queue_number_allocations; ALTER TABLE tasks DROP COLUMN planned_date; ALTER TABLE tasks DROP COLUMN is_scheduled; ALTER TABLE tasks DROP COLUMN schedule_action; ALTER TABLE tasks DROP COLUMN schedule_action_at; ALTER TABLE task_logs DROP COLUMN operation_id; UPDATE schema_meta SET version=8;").map_err(display_error)).unwrap();
         drop(db);
         let db = Database::open_root(root.clone()).unwrap();
-        assert_eq!(db.with_conn(Database::schema_version).unwrap(), 15);
+        assert_eq!(
+            db.with_conn(Database::schema_version).unwrap(),
+            DATABASE_SCHEMA_VERSION
+        );
         assert_eq!(
             db.settings().unwrap().get("ui_font_family").unwrap(),
             "in-line:sarasa-ui-sc"
@@ -5293,7 +5322,10 @@ mod tests {
         create_v7_database(&upgraded_path);
 
         let upgraded = Database::open_at(upgraded_path.clone()).unwrap();
-        assert_eq!(upgraded.with_conn(Database::schema_version).unwrap(), 15);
+        assert_eq!(
+            upgraded.with_conn(Database::schema_version).unwrap(),
+            DATABASE_SCHEMA_VERSION
+        );
         let task = upgraded.get_task(1).unwrap();
         assert_eq!(task.parent_task_id, None);
         assert_eq!(task.subtask_sort_order, 0);
@@ -6754,7 +6786,10 @@ mod tests {
         drop(legacy);
 
         let migrated = Database::open_at(path).unwrap();
-        assert_eq!(migrated.with_conn(Database::schema_version).unwrap(), 15);
+        assert_eq!(
+            migrated.with_conn(Database::schema_version).unwrap(),
+            DATABASE_SCHEMA_VERSION
+        );
         let task = migrated.get_task(created.id).unwrap();
         assert_eq!(task.departments, vec!["法务组"]);
         assert!(!task.has_active_queue);

@@ -101,7 +101,10 @@ mod tests {
             serde_json::to_value(upgraded.get_task(task.id).unwrap()).unwrap(),
             original
         );
-        assert_eq!(upgraded.mcp_basis().unwrap().schema_version, 15);
+        assert_eq!(
+            i64::from(upgraded.mcp_basis().unwrap().schema_version),
+            DATABASE_SCHEMA_VERSION
+        );
         assert!(!upgraded.list_backups().unwrap().is_empty());
     }
     #[test]

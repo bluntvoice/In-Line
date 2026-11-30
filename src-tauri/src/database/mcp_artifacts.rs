@@ -130,11 +130,7 @@ impl Database {
                     if path.exists() {
                         return Err("备份目标已存在，未覆盖".into());
                     }
-                    conn.execute_batch(&format!(
-                        "VACUUM INTO '{}'",
-                        path.to_string_lossy().replace('\'', "''")
-                    ))
-                    .map_err(display_error)
+                    contact_state::write_mcp_backup(conn, &path)
                 })
                 .map_err(|_| err("result_unknown"))?;
             } else {

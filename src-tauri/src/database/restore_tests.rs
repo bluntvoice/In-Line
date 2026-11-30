@@ -154,7 +154,7 @@ fn restoring_the_same_conflict_does_not_expand_the_next_backup() {
         let snap = target.create_backup("manual").unwrap();
         let saved =
             Connection::open_with_flags(&snap.path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-        integrity(&saved, 15);
+        integrity(&saved, DATABASE_SCHEMA_VERSION);
         let rows = business(&saved);
         let pages = ["page_count", "page_size", "freelist_count"].map(|field| {
             saved
@@ -170,7 +170,7 @@ fn restoring_the_same_conflict_does_not_expand_the_next_backup() {
             .unwrap();
         let emergency_db =
             Connection::open_with_flags(&emergency.path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-        integrity(&emergency_db, 15);
+        integrity(&emergency_db, DATABASE_SCHEMA_VERSION);
         assert_eq!(business(&emergency_db), before);
         assert_eq!(generation(&emergency_db), initial_generation + round - 1);
         let statistics = target
@@ -366,7 +366,7 @@ fn remapped_parent_and_children_keep_relationship_numbers_and_history() {
     assert!(activated.has_active_queue && !activated.is_scheduled);
     f.target
         .with_conn(|c| {
-            integrity(c, 15);
+            integrity(c, DATABASE_SCHEMA_VERSION);
             let current = scheduling::owned_allocations(c, p.id)?;
             assert_eq!(
                 current.iter().filter(|row| row.voided_at.is_none()).count(),
@@ -504,7 +504,7 @@ fn invalid_parent_links_and_unproven_parent_candidates_stay_independent() {
         }
         f.target
             .with_conn(|c| {
-                integrity(c, 15);
+                integrity(c, DATABASE_SCHEMA_VERSION);
                 Ok(())
             })
             .unwrap();
@@ -669,7 +669,7 @@ fn conflict_restore_preserves_closed_queues_colors_and_linked_histories() {
     }
     f.target
         .with_conn(|c| {
-            integrity(c, 15);
+            integrity(c, DATABASE_SCHEMA_VERSION);
             let translated: (i64, i64) = c
                 .query_row(
                     "SELECT original.id,corrected.id FROM task_work_events corrected
@@ -770,7 +770,7 @@ fn legacy_restore_migrates_only_the_stage_and_rejects_unsafe_backups() {
             .any(|l| l.content == "版本兼容旧标识" && l.operation_id.is_some()));
         f.target
             .with_conn(|c| {
-                integrity(c, 15);
+                integrity(c, DATABASE_SCHEMA_VERSION);
                 Ok(())
             })
             .unwrap();
@@ -790,7 +790,10 @@ fn legacy_restore_migrates_only_the_stage_and_rejects_unsafe_backups() {
     fs::copy(f.source.create_backup("manual").unwrap().path, &future).unwrap();
     Connection::open(&future)
         .unwrap()
-        .execute("UPDATE schema_meta SET version=16", [])
+        .execute(
+            "UPDATE schema_meta SET version=?1",
+            [DATABASE_SCHEMA_VERSION + 1],
+        )
         .unwrap();
     let generation_before = f.target.with_conn(|c| Ok(generation(c))).unwrap();
     for path in [corrupt, future] {
@@ -857,7 +860,7 @@ fn failed_restore_rolls_back_owner_history_and_generation_and_preserves_emergenc
         .unwrap();
     let saved =
         Connection::open_with_flags(&backup.path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-    integrity(&saved, 15);
+    integrity(&saved, DATABASE_SCHEMA_VERSION);
     assert_eq!(business(&saved), before);
     assert_eq!(generation(&saved), generation_before);
     drop(saved);
@@ -865,7 +868,7 @@ fn failed_restore_rolls_back_owner_history_and_generation_and_preserves_emergenc
     staged_files_cleared(&f.target);
     f.target
         .with_conn(|c| {
-            integrity(c, 15);
+            integrity(c, DATABASE_SCHEMA_VERSION);
             Ok(())
         })
         .unwrap();
