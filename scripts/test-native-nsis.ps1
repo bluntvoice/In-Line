@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('lifecycle','upgrade','file-lock','mcp-lock','uninstaller-lock','file-deny','registry-deny','uninstall-registry-deny','shortcut-deny','ps-exit','ps-compile-deny','ps-hang','upgrade-v8','upgrade-v14','native-ui')][string]$Scenario,
+    [Parameter(Mandatory)][ValidateSet('lifecycle','upgrade','file-lock','mcp-lock','uninstaller-lock','file-deny','registry-deny','uninstall-registry-deny','shortcut-deny','ps-exit','ps-compile-deny','ps-hang','upgrade-v8','upgrade-v14','upgrade-v15','native-ui')][string]$Scenario,
     [Parameter(Mandatory)][string]$PackageDirectory,
     [Parameter(Mandatory)][string]$ExpectedCommit,
     [Parameter(Mandatory)][string]$OutputDirectory
@@ -299,44 +299,59 @@ function Test-DatabaseUpgrade([int]$oldVersion) {
     $oldSha='1baac96252af2665274f2a955b3adacfa80519fd'
     if($oldVersion -eq 8) {
         Check ((Hash $oldInstaller) -eq 'f8e0bf5d1ec4ef1c4759579713aa8ca49be05624acd74c50af49a62b30842f68') 'Pinned v0.4.0 baseline hash' $true
+    } elseif($oldVersion -eq 15) {
+        $oldSha='42271c6f89cb00f6e5d043d2ba7ad5d3105bd2cc'
+        $oldInstaller=Join-Path $package 'baseline-v15.exe'
+        $oldVerification=Get-Content (Join-Path $package 'v15-verification.json') -Raw | ConvertFrom-Json
+        Check ($oldVerification.ExpectedCommit -eq $oldSha -and $oldVerification.PayloadMatched -and (Hash $oldInstaller) -eq $oldVerification.Sha256.ToLowerInvariant()) 'Pinned v15 payload and installer hash' $true
     } else {
         $oldSha='62288a61f673f49ec8530063bb8dc349dcf3a934'
         $oldInstaller=Join-Path $package 'baseline-v14.exe'
         $oldVerification=Get-Content (Join-Path $package 'v14-verification.json') -Raw | ConvertFrom-Json
         Check ($oldVerification.ExpectedCommit -eq $oldSha -and $oldVerification.PayloadMatched -and (Hash $oldInstaller) -eq $oldVerification.Sha256.ToLowerInvariant()) 'Pinned v14 payload and installer hash' $true
     }
-    $result.databaseMigration=[ordered]@{baselineSha=$oldSha;baselineInstallerSha256=(Hash $oldInstaller);startupSchema=$oldVersion;finalSchema=15}
+    $result.databaseMigration=[ordered]@{baselineSha=$oldSha;baselineInstallerSha256=(Hash $oldInstaller);startupSchema=$oldVersion;finalSchema=16}
     $op=Run-NSIS $oldInstaller 'baseline-install'
     Check (!$op.timedOut -and $op.exitCode -eq 0) 'Baseline NSIS installation completed' $true
     $oldBinary=Hash (Join-Path $install 'in-line.exe')
     Open-InstalledDatabase $oldVersion 'baseline-gui'
     Verify-Database 'seed' $database $oldVersion
     $seedHash=Hash $database
-    $null=Install-Candidate 'upgrade-to-v15'
+    $null=Install-Candidate 'upgrade-to-v16'
     Check ((Hash $database) -eq $seedHash) 'NSIS upgrade preserves source before app migration' $true
-    Open-InstalledDatabase 15 'candidate-gui'
-    Verify-Database 'verify' $database 15
+    Open-InstalledDatabase 16 'candidate-gui'
+    Open-InstalledDatabase 16 'candidate-restart'
+    Verify-Database 'verify' $database 16
     $before=@(Get-ChildItem -LiteralPath (Join-Path (Split-Path $database) 'backups') -File -Filter '*-before-migration.db')
     Check ($before.Count -eq 1) 'Real program generated exactly one before-migration backup' $true
     Verify-Database 'verify' $before[0].FullName $oldVersion
     $prove=Hash $before[0].FullName
-    Verify-Database 'sentinel' $database 15
-    $retained=Join-Path $lab 'preserved-v15.db'
-    Move-Item -LiteralPath $database -Destination $retained
-    $retainedHash=Hash $retained
+    Verify-Database 'sentinel' $database 16
+    $retained=Join-Path $lab 'preserved-v16.db'
+    $retainedHash=Hash $database
     $null=Uninstall-Candidate 'candidate-uninstall-for-data-rollback'
+    Check ((Hash $database) -eq $retainedHash -and (Hash $before[0].FullName) -eq $prove) 'Uninstall preserves upgraded database and migration backup' $true
     $op=Run-NSIS $oldInstaller 'reinstall-old-program'
     Check (!$op.timedOut -and $op.exitCode -eq 0 -and (Hash (Join-Path $install 'in-line.exe')) -eq $oldBinary) 'System rollback restored exact prior program bytes' $true
-    Check (!(Test-Path -LiteralPath $database)) 'Rollback destination has no active v15 database' $true
+    $oldProbe=Start-Owned (Join-Path $install 'in-line.exe') @() 'reject-new-schema'
+    $rejected=$oldProbe.process.WaitForExit(25000)
+    if(!$rejected){Stop-Owned $oldProbe}
+    $refusal=$oldProbe.stderr.GetAwaiter().GetResult()
+    $refusal | Set-Content -LiteralPath (Join-Path $out 'old-program-refusal.txt') -Encoding utf8
+    $blocked=$rejected -and $oldProbe.process.ExitCode -ne 0 -and $refusal -match '数据库版本高于本程序'
+    Check $blocked 'Old production executable rejects v16 before opening the application' $false
+    Check ((Hash $database) -eq $retainedHash) 'Old program refusal leaves v16 database unchanged' $true
+    Move-Item -LiteralPath $database -Destination $retained
+    Check (!(Test-Path -LiteralPath $database)) 'Rollback destination has no active v16 database' $true
     Copy-Item -LiteralPath $before[0].FullName -Destination $database
     Check ((Hash $database) -eq $prove) 'Old program receives matched before-migration backup' $true
     Open-InstalledDatabase $oldVersion 'rollback-gui'
     Verify-Database 'verify' $database $oldVersion
-    Verify-Database 'preserved' $retained 15
-    Check ((Hash $retained) -eq $retainedHash -and (Hash $before[0].FullName) -eq $prove) 'Rollback preserves v15 with its new data and untouched migration backup' $true
+    Verify-Database 'preserved' $retained 16
+    Check ((Hash $retained) -eq $retainedHash -and (Hash $before[0].FullName) -eq $prove) 'Rollback preserves v16 with its new data and untouched migration backup' $true
     $result.databaseMigration.sourceDatabaseSha256=$seedHash
     $result.databaseMigration.beforeMigrationSha256=$prove
-    $result.databaseMigration.preservedV15Sha256=$retainedHash
+    $result.databaseMigration.preservedV16Sha256=$retainedHash
     $op=Run-NSIS (Join-Path $install 'uninstall.exe') 'uninstall-old-program' $true
     Check (!$op.timedOut -and $op.exitCode -eq 0) 'Old program uninstalled after verification' $true
 }
@@ -355,8 +370,8 @@ try {
     if($Scenario -ne 'native-ui'){Seed-SyntheticData}
     Check ((@((DataState).Values | Where-Object { !$_.Length })).Count -eq 0) 'Synthetic data baseline digests are readable' $true
     $before=Snapshot 'initial'
-    if($Scenario -in @('upgrade-v8','upgrade-v14')) {
-        $oldVersion=if($Scenario -eq 'upgrade-v8'){8}else{14}
+    if($Scenario -in @('upgrade-v8','upgrade-v14','upgrade-v15')) {
+        $oldVersion=[int]($Scenario -replace '^upgrade-v','')
         Test-DatabaseUpgrade $oldVersion
     } elseif($Scenario -eq 'native-ui') {
         $null=Install-Candidate 'interactive-fresh'

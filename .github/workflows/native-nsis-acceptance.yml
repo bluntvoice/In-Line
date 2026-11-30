@@ -80,18 +80,18 @@ jobs:
           $remote = git -C harness ls-remote origin refs/heads/feat/scheduled-items
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $baseSha = ($remote -split '\s+')[0]
-          if ($env:CANDIDATE_BRANCH -eq 'diagnostics/v050-f4-r2-w03-combined') {
+          if ($env:CANDIDATE_BRANCH -eq 'codex/v050-f1-f2-f3') {
             if ($env:GITHUB_REPOSITORY -ne 'bluntvoice/In-Line' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
-                $env:RUNNER_OS -ne 'Windows' -or $env:GITHUB_REF -ne 'refs/heads/diagnostics/v050-f4-native-20261127' -or
-                $env:PRODUCT_REF -ne '42271c6f89cb00f6e5d043d2ba7ad5d3105bd2cc') { throw 'Unexpected F4 harness, host or pinned product SHA' }
-            $reviewedBase = 'e276844fc08b3a308c14938f0c6cc232926bfa3c'
+                $env:RUNNER_OS -ne 'Windows' -or $env:GITHUB_REF -ne 'refs/heads/diagnostics/v050-contact-association-native-20261130' -or
+                $env:PRODUCT_REF -ne 'c184ca053840946952e6eae0050eb08099ad436a') { throw 'Unexpected F4 harness, host or pinned product SHA' }
+            $reviewedBase = '42271c6f89cb00f6e5d043d2ba7ad5d3105bd2cc'
             $candidate = git -C harness ls-remote origin "refs/heads/$env:CANDIDATE_BRANCH"
             if ($LASTEXITCODE -ne 0 -or ($candidate -split '\s+')[0] -ne $env:PRODUCT_REF) { throw 'F4 product branch drift' }
             git -C harness fetch origin $env:PRODUCT_REF $reviewedBase
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             git -C harness merge-base --is-ancestor $reviewedBase $env:PRODUCT_REF
             if ($LASTEXITCODE -ne 0) { throw 'F4 R2 product does not descend from the prior integrated candidate' }
-            if ((git -C harness rev-parse "$env:PRODUCT_REF^{tree}") -ne 'd9b29bf1625ae35423d4179406d91ffff8483380' -or
+            if ((git -C harness rev-parse "$env:PRODUCT_REF^{tree}") -ne '47c383feabb847f5d17840a26e2f84d709687909' -or
                 (git -C harness rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'F4 product tree or harness SHA mismatch' }
             "F4 product=$env:PRODUCT_REF harness=$env:GITHUB_SHA base=$reviewedBase"
           } elseif ($env:CANDIDATE_BRANCH) {
@@ -176,6 +176,24 @@ jobs:
           if($setup.Count -ne 1 -or $report.Count -ne 1 -or (Get-FileHash -LiteralPath $setup[0].FullName).Hash -ne '6E907DC01944708FA81126DB5CB6DB4290BC8DA7D7C5F23CB1530CC22BDB66D2'){throw 'v14 control artifact contents changed'}
           Copy-Item -LiteralPath $setup[0].FullName -Destination 'product/release/native-package/baseline-v14.exe'
           Copy-Item -LiteralPath $report[0].FullName -Destination 'product/release/native-package/v14-verification.json'
+      - name: Import the verified v15 rollback installer
+        if: inputs.verified_package_run == ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $oldSha='42271c6f89cb00f6e5d043d2ba7ad5d3105bd2cc'
+          $oldRun='46341576057'
+          $data=gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$oldRun" | ConvertFrom-Json
+          if($LASTEXITCODE -or $data.head_sha -ne $oldSha -or $data.conclusion -ne 'success'){throw 'v15 source is not the accepted build'}
+          $root=Join-Path $env:RUNNER_TEMP 'f4-approved-v15'
+          gh run download $oldRun --repo $env:GITHUB_REPOSITORY --name "In-Line-dev-windows-x64-$oldSha" --dir $root
+          if($LASTEXITCODE){throw 'Cannot fetch v15 witness'}
+          $setup=@(Get-ChildItem -LiteralPath $root -Recurse -File -Filter '*-setup.exe')
+          $report=@(Get-ChildItem -LiteralPath $root -Recurse -File -Filter 'installer-verification.json')
+          if($setup.Count -ne 1 -or $report.Count -ne 1 -or (Get-FileHash -LiteralPath $setup[0].FullName).Hash -ne 'A1F2D73E00EA655C5798C22D03D6BFA7DA0143241958EB129BCB82BBA6B7FB01'){throw 'v15 installer digest changed'}
+          Copy-Item -LiteralPath $setup[0].FullName -Destination 'product/release/native-package/baseline-v15.exe'
+          Copy-Item -LiteralPath $report[0].FullName -Destination 'product/release/native-package/v15-verification.json'
       - name: Reuse only an already verified package for the unchanged product SHA
         if: inputs.verified_package_run != ''
         shell: pwsh
@@ -205,7 +223,7 @@ jobs:
           INCLUDE_2022: ${{ inputs.compare_2022 }}
           PACKAGE_RUN: ${{ inputs.verified_package_run }}
         run: |
-          $cases = @('lifecycle','upgrade-v8','upgrade-v14')
+          $cases = @('lifecycle','upgrade-v8','upgrade-v14','upgrade-v15')
           $matrix = @($cases | ForEach-Object { @{os='windows-2025';scenario=$_} })
           if ($env:INCLUDE_2022 -eq 'true') { $matrix += @{os='windows-2022';scenario='lifecycle'} }
           "matrix=$(@{include=$matrix} | ConvertTo-Json -Depth 4 -Compress)" >> $env:GITHUB_OUTPUT
