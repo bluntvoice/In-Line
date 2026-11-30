@@ -1,6 +1,8 @@
 use crate::models::*;
 #[cfg(windows)]
 mod cli;
+#[allow(dead_code, reason = "F4 production database wiring follows in stage 2")]
+mod contact_association;
 pub(crate) mod domain;
 #[cfg(windows)]
 mod mcp_artifacts;
