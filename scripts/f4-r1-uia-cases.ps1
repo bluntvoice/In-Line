@@ -373,6 +373,8 @@ function R1-Dpi([int]$scale){
 function R1-DpiExtended {
   Step 'r1-dpi125-apply' {
     $value=Set-HostedDisplayScale 125
+    [void][InlineUiWindow]::ShowWindow($window,3)
+    Start-Sleep -Milliseconds 400
     $rect=[Windows.Automation.AutomationElement]::FromHandle($window).Current.BoundingRectangle
     if($value -ne 120 -or $rect.IsEmpty){throw '125 percent was not measured on the actual app'}
     @{scale=125;windowDpi=$value;size="$($rect.Width)x$($rect.Height)"}

@@ -12,6 +12,10 @@ public static class InlineUiWindow {
  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
  [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
+ [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+ [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr window,int command);
+ [StructLayout(LayoutKind.Sequential)] public struct Frame {public int Left,Top,Right,Bottom;}
+ [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr window,uint attr,out Frame bounds,uint size);
  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd,IntPtr after,int x,int y,int w,int h,uint flags);
  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x,int y);
  [DllImport("user32.dll")] public static extern void mouse_event(uint flags,uint x,uint y,uint data,IntPtr extra);
@@ -149,7 +153,38 @@ function Fill([string]$pattern,[string]$value,[bool]$commit=$false){
   }
   if($commit){[Windows.Forms.SendKeys]::SendWait('{ENTER}')}
 }
+function Screen-PhysicalFrame([string]$label){
+  $previous=[InlineUiWindow]::SetThreadDpiAwarenessContext([IntPtr](-4))
+  if($previous -eq [IntPtr]::Zero){throw 'Cannot select physical screenshot coordinates for test thread'}
+  try{
+    $frame=[InlineUiWindow+Frame]::new()
+    $result=[InlineUiWindow]::DwmGetWindowAttribute($window,9,[ref]$frame,16)
+    if($result -ne 0){throw "Cannot read DWM bounds: $result"}
+    $width=$frame.Right-$frame.Left
+    $height=$frame.Bottom-$frame.Top
+    if($width -lt 100 -or $height -lt 100){throw 'Actual window rectangle is invalid'}
+    $screen=[Windows.Forms.Screen]::FromHandle($window).Bounds
+    if($frame.Left -lt $screen.Left -or $frame.Top -lt $screen.Top -or $frame.Right -gt $screen.Right -or $frame.Bottom -gt $screen.Bottom){
+      throw 'Actual product frame still extends past the hosted display'
+    }
+    $b=[Drawing.Bitmap]::new($width,$height)
+    $g=[Drawing.Graphics]::FromImage($b)
+    try{
+      $g.CopyFromScreen($frame.Left,$frame.Top,0,0,$b.Size)
+      $b.Save((Join-Path $Output "$label.png"),[Drawing.Imaging.ImageFormat]::Png)
+      Write-Host "F4_R1_FRAME capture=$label width=$width height=$height hwndDpi=$([InlineUiWindow]::GetDpiForWindow($window))"
+    }finally{$g.Dispose();$b.Dispose()}
+  }finally{[void][InlineUiWindow]::SetThreadDpiAwarenessContext($previous)}
+}
 function Screen([string]$label){
+  if($env:F4_R1_MODE -eq 'dpi125-extended' -and [InlineUiWindow]::GetDpiForWindow($window) -eq 120){
+    [void][InlineUiWindow]::SetForegroundWindow($window)
+    [uint32]$owner=0
+    [void][InlineUiWindow]::GetWindowThreadProcessId([InlineUiWindow]::GetForegroundWindow(),[ref]$owner)
+    if($owner -ne $process.Id){throw 'Physical screenshot target is outside product PID'}
+    Screen-PhysicalFrame $label
+    return
+  }
   [void][InlineUiWindow]::SetForegroundWindow($window)
   $r=[Windows.Automation.AutomationElement]::FromHandle($window).Current.BoundingRectangle
   $b=[Drawing.Bitmap]::new([int]$r.Width,[int]$r.Height)
