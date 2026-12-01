@@ -20,6 +20,9 @@ jobs:
           - scale: 'entries'
             endpoints: '0'
             mode: contact-association-entries
+          - scale: 'cli'
+            endpoints: '0'
+            mode: contact-association-cli
           - scale: 'perf'
             endpoints: '1'
             mode: contact-association-perf

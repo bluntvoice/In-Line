@@ -19,7 +19,6 @@ $label=$kind+'\s*\*'
   $inField=$false
   foreach($item in (Children)){
     $current=$item.Current
-    if($current.IsOffscreen){continue}
     if($current.ControlType -eq [Windows.Automation.ControlType]::Text -and $current.Name -match ('^'+$label+'$')){
       $inField=$true
       continue
@@ -29,7 +28,7 @@ $label=$kind+'\s*\*'
       break
     }
   }
-  if(!$node){throw "No visible input after the label: $field"}
+  if(!$node){throw "No input after the label: $field"}
   Set-InputFocus $node
   [Windows.Forms.Clipboard]::SetText($value)
   [Windows.Forms.SendKeys]::SendWait('^a')

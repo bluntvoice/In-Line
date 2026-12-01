@@ -134,8 +134,6 @@ try {
   assert.equal(caps.schemaVersion,16);
   assert.equal(caps.permissions.fullRead,false);
   assert.deepEqual(caps.scope.departments,["海运业务部"]);
-  const preferences=await call("manage_preferences",{action:"get"});
-  assert.doesNotMatch(JSON.stringify(preferences),/f4_settings|contact_association|association_enabled/);
   const args={action:"backup",idempotencyKey:"f4-perf-100k",reason:"隔离环境合成备份验收",
     intent:{summary:"隔离环境合成备份验收",explicitUserRequest:true,confirmedRealWork:true}};
   report.peakBeforeBytes=await peak();
@@ -177,6 +175,10 @@ try {
   assert.deepEqual(unexpected,[]);
   const inspected=await Promise.all(candidates.map(async entry=>await scans.get(entry)));
   assert.deepEqual([...matches],[]);
+
+  const preferences=await call("manage_preferences",{action:"get"});
+  assert.doesNotMatch(JSON.stringify(preferences),/f4_settings|contact_association|association_enabled/);
+  report.peakAfterPreferencesBytes=await peak();
   Object.assign(report,{outputJournalObserved:candidates.length,outputJournalInspected:inspected.filter(value=>value?.bytes!==undefined).length,
     outputJournalBytes:inspected.flatMap(value=>value?.bytes===undefined?[]:[value.bytes]),unexpectedTemporaryResidue:residue.length,
     unauthorizedTemporaryFileEvents:unexpected.length,privateSentinelsObserved:matches.size,privateArtifactRows:0,

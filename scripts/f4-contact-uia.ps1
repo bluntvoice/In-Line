@@ -348,7 +348,17 @@ try {
   try{Screen 'first-visible-window'}catch{"First native screenshot unavailable: $($_.Exception.Message)"}
 
 
+
+  if($env:F4_R1_MODE -eq 'contact-association-cli'){
+    . (Join-Path $PSScriptRoot 'f4-r1-uia-support.ps1')
+    . (Join-Path $PSScriptRoot 'f4-contact-uia-cases.ps1')
+    . (Join-Path $PSScriptRoot 'f4-contact-cli.ps1')
+    [void][InlineUiWindow]::ShowWindow($window,3)
+    A-Cli
+    exit 0
+  }
   if($env:F4_R1_MODE -eq 'contact-association-entries'){
+    $env:F4_R2_SCALE='125'
     . (Join-Path $PSScriptRoot 'f4-r1-uia-support.ps1')
     . (Join-Path $PSScriptRoot 'f4-contact-uia-cases.ps1')
     try{
