@@ -44,14 +44,16 @@ function W-Click([string]$pattern,[string]$kind='Button') {
   }catch{$false}})
   $hit=[IntPtr]::Zero
   foreach($target in $targets){
-    $point=[Windows.Point]::new()
-    if(!$target.TryGetClickablePoint([ref]$point)){
+    try{
+      $point=$target.GetClickablePoint()
+      $x=[int]$point.X
+      $y=[int]$point.Y
+    }catch{
       $rect=$target.Current.BoundingRectangle
       if($rect.IsEmpty -or $rect.Width -lt 1 -or $rect.Height -lt 1){continue}
-      $point=[Windows.Point]::new($rect.X+$rect.Width/2,$rect.Y+$rect.Height/2)
+      $x=[int]($rect.X+$rect.Width/2)
+      $y=[int]($rect.Y+$rect.Height/2)
     }
-    $x=[int]$point.X
-    $y=[int]$point.Y
     $hit=[F4WindowProbe]::RootAt($x,$y)
     if($hit -eq $window){break}
   }
