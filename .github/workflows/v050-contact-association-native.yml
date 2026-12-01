@@ -1,0 +1,48 @@
+name: F4 contact association installed Windows GUI
+
+on:
+  push:
+    branches: [diagnostics/v050-contact-association-native-20261130]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  installed:
+    if: github.repository == 'bluntvoice/In-Line' && github.ref == 'refs/heads/diagnostics/v050-contact-association-native-20261130'
+    runs-on: windows-2025
+    timeout-minutes: 24
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - scale: '100'
+            endpoints: '1'
+          - scale: '125'
+            endpoints: '0'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Verify Actions runtime
+        shell: pwsh
+        run: ./scripts/check-github-actions-runtime.ps1
+      - name: Exercise exact installed candidate on hosted Windows desktop
+        shell: pwsh
+        timeout-minutes: 20
+        env:
+          GH_TOKEN: ${{ github.token }}
+          F4_R1_MODE: contact-association
+          F4_R2_SCALE: ${{ matrix.scale }}
+          F4_CONTACT_ENDPOINTS: ${{ matrix.endpoints }}
+        run: ./scripts/f4-contact-hosted-installer.ps1 -BuildRun 46391577909 -Commit c184ca053840946952e6eae0050eb08099ad436a -BuildBranch 'diagnostics/v050-contact-association-native-20261130' -OutputDirectory "release/f4-contact-$env:F4_R2_SCALE"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: f4-contact-native-${{ matrix.scale }}
+          path: release/f4-contact-${{ matrix.scale }}/
+          retention-days: 14
+          if-no-files-found: warn
