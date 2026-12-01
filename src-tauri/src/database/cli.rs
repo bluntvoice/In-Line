@@ -133,9 +133,13 @@ impl Database {
                 return Err(err("invalid_arguments"));
             }
             let (status,raw):(String,Option<String>)=conn.query_row("SELECT status,result_json FROM mcp_artifact_jobs WHERE client_id=? AND request_key=?",params![client,args.idempotency_key],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(sql)?.ok_or_else(||err("not_found"))?;
-            let value = raw
+            let mut value = raw
                 .map(|s| serde_json::from_str::<Json>(&s).map_err(|_| err("internal_error")))
                 .transpose()?;
+            if status == "complete" {
+                let completed = value.as_mut().ok_or_else(|| err("result_unknown"))?;
+                super::mcp_artifacts::strip_artifact_integrity(completed)?;
+            }
             // Metadata only. Never open, create, repair or read back the artifact file.
             return Ok(
                 json!({"idempotencyKey":args.idempotency_key,"readOnly":true,"kind":"artifact","ledgerStatus":status,"currentStateVerification":"not_reexecuted","receipt":value,"artifactContentsReturned":false}),

@@ -373,6 +373,19 @@ async fn phase5_saved_queries_preferences_incremental_inspection_and_jobs_use_or
         .unwrap()
         .ends_with(".db"));
     assert!(backup["data"].get("items").is_none());
+    let (code, replay) = run(&f, &["data", "backup"], Some(body("backup")), true).await;
+    assert_eq!(code, 0, "{replay}");
+    assert_eq!(
+        replay["data"]["artifactName"],
+        backup["data"]["artifactName"]
+    );
+    assert_eq!(replay["data"]["auditId"], backup["data"]["auditId"]);
+    assert_eq!(replay["data"]["replayed"], true);
+    assert_eq!(
+        replay["data"]["verificationStatus"],
+        "verified_after_commit"
+    );
+    assert!(replay["data"].get("contentHash").is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

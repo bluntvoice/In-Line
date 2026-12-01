@@ -528,6 +528,123 @@ fn p4_artifact_unknown_result_never_regenerates_and_permission_change_rejects_ol
 }
 
 #[test]
+fn p4_completed_artifacts_replay_only_with_the_original_file_identity() {
+    let (db, a, root) = fixture();
+    let task_id = create(&db, &a, "synthetic-proof");
+    for (kind, format) in [("backup", None), ("export", Some("json"))] {
+        let args: BusinessDataArgs = serde_json::from_value(json!({
+            "action":kind, "format":format, "idempotencyKey":kind,
+            "intent":intent(), "reason":"explicit synthetic artifact"
+        }))
+        .unwrap();
+        let first = db
+            .mcp_artifact("a", &a, args.clone(), || Ok(b"{\"count\":1}".to_vec()))
+            .unwrap();
+        assert_eq!(first["verificationStatus"], "verified_after_commit");
+        assert!(first.get("contentHash").is_none());
+        let path = db
+            .backup_dir
+            .join("mcp-created")
+            .join(first["artifactName"].as_str().unwrap());
+        let original = fs::read(&path).unwrap();
+        let committed = rows(&db);
+        let replay = db
+            .mcp_artifact("a", &a, args.clone(), || panic!("must not regenerate"))
+            .unwrap();
+        assert_eq!(replay["verificationStatus"], "verified_after_commit");
+        assert_eq!(replay["auditId"], first["auditId"]);
+        assert_eq!(replay["artifactName"], first["artifactName"]);
+        assert_eq!(replay["replayed"], true);
+        assert!(replay.get("contentHash").is_none());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(rows(&db), committed);
+        assert_eq!(
+            db.mcp_artifact_receipt("other-synthetic-client", &a, args.clone())
+                .unwrap_err()
+                .code,
+            "result_unknown"
+        );
+
+        let hidden = path.with_extension("fixture-held");
+        fs::rename(&path, &hidden).unwrap();
+        assert_eq!(
+            db.mcp_artifact("a", &a, args.clone(), || panic!("must not regenerate"))
+                .unwrap_err()
+                .code,
+            "result_unknown"
+        );
+        assert!(!path.exists());
+        fs::rename(&hidden, &path).unwrap();
+
+        if kind == "backup" {
+            let changed = Connection::open(&path).unwrap();
+            changed
+                .execute(
+                    "UPDATE tasks SET title='modified--proof' WHERE id=?1",
+                    [task_id],
+                )
+                .unwrap();
+            Database::check_integrity(&changed).unwrap();
+        } else {
+            fs::write(&path, b"{\"count\":2}").unwrap();
+        }
+        assert_eq!(fs::metadata(&path).unwrap().len(), original.len() as u64);
+        assert_eq!(
+            db.mcp_artifact("a", &a, args.clone(), || panic!("must not regenerate"))
+                .unwrap_err()
+                .code,
+            "result_unknown"
+        );
+        fs::write(&path, b"broken synthetic file").unwrap();
+        assert_eq!(
+            db.mcp_artifact_receipt("a", &a, args.clone())
+                .unwrap_err()
+                .code,
+            "result_unknown"
+        );
+        fs::write(&path, &original).unwrap();
+        assert_eq!(rows(&db), committed);
+
+        // Historical completed rows lack an independently recorded digest.
+        db.with_conn(|conn| {
+            conn.execute("UPDATE mcp_artifact_jobs SET result_json=json_remove(result_json,'$.contentHash') WHERE client_id='a' AND request_key=?1", [kind]).map_err(display_error)?;
+            Ok(())
+        }).unwrap();
+        assert_eq!(
+            db.mcp_artifact_receipt("a", &a, args.clone())
+                .unwrap_err()
+                .code,
+            "result_unknown"
+        );
+        let read_only = db
+            .cli_receipt(
+                "a",
+                &a,
+                crate::application::cli::ReceiptArgs {
+                    idempotency_key: kind.into(),
+                    kind: Some("artifact".into()),
+                },
+            )
+            .unwrap();
+        assert_eq!(read_only["ledgerStatus"], "complete");
+        assert_eq!(read_only["artifactContentsReturned"], false);
+        assert_eq!(read_only["receipt"]["artifactName"], first["artifactName"]);
+
+        db.with_conn(|conn| {
+            conn.execute("UPDATE mcp_artifact_jobs SET result_json='{}' WHERE client_id='a' AND request_key=?1", [kind]).map_err(display_error)?;
+            Ok(())
+        }).unwrap();
+        assert_eq!(
+            db.mcp_artifact_receipt("a", &a, args).unwrap_err().code,
+            "result_unknown"
+        );
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+    drop(db);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn p4_backup_merge_translates_correction_ids_and_preserves_original_voided_history() {
     let (source, a, _) = fixture();
     let id = create(&source, &a, "corrected");
