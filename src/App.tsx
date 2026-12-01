@@ -142,7 +142,6 @@ export default function App(){
   useEffect(()=>{
     void refresh();
     const offData=api.onDataChanged(()=>void refresh());
-    const offNew=api.onNewTask(()=>setEditing(null));
     const offTaskUi=api.onTaskUiAction(({id,action})=>{
       void api.getTask(id).then(task=>{
         if(action==="view")showTaskDetails(task);
@@ -154,7 +153,7 @@ export default function App(){
     });
     void api.getVersion().then(setVersion).catch(()=>undefined);
     void api.globalShortcutAvailable().then(available=>{if(!available)toast("全局快捷键注册失败，请到软件设置中更换组合");}).catch(()=>undefined);
-    return()=>{offData();offNew();offTaskUi();};
+    return()=>{offData();offTaskUi();};
   },[]);
 
   const source=useMemo(()=>{

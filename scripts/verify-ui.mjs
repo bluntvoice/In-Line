@@ -32,6 +32,14 @@ const detail=(id,status)=>({taskId:id,taskType:"合同审查",hasProcessedOrComp
 const details=[detail(1,"processed"),detail(2,"completed"),detail(3,"waiting_materials")];
 const specific={bootstrap:async()=>({queue,archive,trash:[],masters:{departments:["测试部门"],contacts:["测试人员"],taskTypes:["合同审查"]},settings:{...settings},backups:[]}),getVersion:async()=>"0.4.0",globalShortcutAvailable:async()=>true,launchAtLogin:async()=>false,getFloatingVisible:async()=>false,getUIScale:async()=>"100",getRecommendedFontStatus:async()=>({phase:"idle",downloadedBytes:0,totalBytes:25443648,percent:0,message:null}),onRecommendedFontProgress:()=>()=>{},onFloatingVisibilityChanged:()=>()=>{},getTask:async id=>all.find(t=>t.id===id),listParentTaskCandidates:async()=>all.filter(t=>!t.parentTaskId),listSubtasks:async id=>all.filter(t=>t.parentTaskId===id),getLogs:async()=>[],getWorkEvents:async()=>[],listBackups:async()=>[],onDataChanged:cb=>{callbacks.add(cb);return()=>callbacks.delete(cb)},onNewTask:()=>()=>{},onTaskUiAction:()=>()=>{},setSetting:async(key,value)=>{settings[key]=String(value);callbacks.forEach(cb=>cb())},getStatistics:async(start,end)=>({range:{start,end},summary:{handledTasks:3,topLevelTasks:2,subtasks:1,processed:1,completed:1,waitingMaterials:1,waitingConfirmation:0,waitingCounterpartyConfirmation:0,rateMode:"processing",rateNumerator:2,rateDenominator:3,completionRate:66.67},byTaskType:[{taskType:"合同审查",handledTasks:3,completed:1,pendingFollowUp:2}],byDepartment:[{department:"测试部门",handledTasks:3,completed:1,pendingFollowUp:2}],trend:[{periodStart:start.slice(0,10),handledTasks:3,processed:1,completed:1}],trendGranularity:"day"}),getStatisticsDetails:async(...args)=>{window.__inlineCalls.push(["type",...args]);return details},getStatisticsTrendDetails:async(...args)=>{window.__inlineCalls.push(["trend",...args]);return args[2]?details.filter(t=>t.resultStatus===args[2]):details}};
 const originalStatistics=specific.getStatistics;
+specific.onQuickAddClosed=callback=>{
+  window.__quickAddClosed=callback;
+  return()=>delete window.__quickAddClosed;
+};
+specific.closeQuickAdd=async()=>{
+  window.__inlineCalls.push(["quick-add-close"]);
+  window.__quickAddClosed?.();
+};
 const fonts=${JSON.stringify(nativeFonts)};
 specific.listSystemFonts=async()=>{window.__inlineCalls.push(["fonts"]);return fonts};
 specific.getUIFontSelection=async()=>{const requested=settings.ui_font_family??"",effective=fonts.find(f=>f.family===requested)?.family??"";return{requested,effective,missing:Boolean(requested&&!effective)}};
@@ -164,7 +172,6 @@ if (${JSON.stringify(mode)} === "history") {
 }
 
 specific.observeContactAssociationEnabled=callback=>{callback(true);return()=>{}};
-specific.onQuickAddClosed=()=>()=>{};
 if (${mode === "f4-association"}) {
   const depts=["海运业务部","空运业务部","风控部","海外事业部"];
   const contacts=["张三","李四","王五","赵六"];
@@ -362,6 +369,18 @@ try {
     if(process.env.INLINE_F4_BROWSER_SCREENSHOT){
       await quick.screenshot({path:process.env.INLINE_F4_BROWSER_SCREENSHOT,fullPage:true});
     }
+    await popup.getByRole("button",{name:"取消",exact:true}).click();
+    await chip(popup,"海运业务部").waitFor({state:"hidden"});
+    await select(popup,1,"张三");
+    await chip(popup,"海运业务部").waitFor();
+    await quick.keyboard.press("Escape");
+    await chip(popup,"海运业务部").waitFor({state:"hidden"});
+    await select(popup,1,"张三");
+    await chip(popup,"海运业务部").waitFor();
+    await popup.getByPlaceholder("一句话说明要处理的事项").fill("快捷窗口复核委托");
+    await popup.locator(".form-actions .primary").click();
+    await chip(popup,"海运业务部").waitFor({state:"hidden"});
+    assert.equal(await quick.evaluate(()=>window.__inlineCalls.filter(call=>call[0]==="quick-add-close").length),3);
     await quick.close();
     console.log("PASS F4 browser: create, future, edit, child and quick-add; sources, suppression, save retry, delayed responses, setting switch");
   }

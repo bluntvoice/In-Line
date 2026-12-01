@@ -66,6 +66,7 @@ export const api={
     }).catch(()=>undefined);
     return()=>{disposed=true;dispose?.();};
   },
+  closeQuickAdd:()=>invoke<void>("close_quick_add"),
   setTaskTicketColor:(id:number,color:string|null)=>invoke<void>("set_task_ticket_color",{id,color}),
   createSubtask:(input:CreateSubtaskInput,pauses:ContactPauseRequest[]=[],automaticDepartments:string[]=[])=>
     invoke<LegalTask>("create_associated_subtask",{input,pauses,automaticDepartments}),

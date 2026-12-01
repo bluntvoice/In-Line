@@ -92,6 +92,12 @@ use tauri_plugin_window_state::StateFlags;
 
 struct GlobalShortcutStatus(Mutex<GlobalShortcutConfig>);
 struct UiScaleState(Mutex<f64>);
+#[derive(Default)]
+struct QuickAddLayer(Mutex<Option<LayerBeforeQuickAdd>>);
+struct LayerBeforeQuickAdd {
+    floating_was_topmost: bool,
+    previous_focus: Option<&'static str>,
+}
 struct GlobalShortcutConfig {
     shortcut: String,
     available: bool,
@@ -135,11 +141,49 @@ fn emit_floating_visibility(app: &tauri::AppHandle) {
         }
     }
 }
-fn show_main(app: &tauri::AppHandle) {
-    for label in ["floating", "quick-add"] {
-        if let Some(window) = app.get_webview_window(label) {
-            let _ = window.hide();
+fn hide_quick_add(app: &tauri::AppHandle) -> Result<(), String> {
+    let window = app
+        .get_webview_window("quick-add")
+        .ok_or("快捷新增窗口尚未创建")?;
+    let was_focused = window.is_focused().unwrap_or(false);
+    window.hide().map_err(|error| error.to_string())?;
+
+    let state = app.state::<QuickAddLayer>();
+    let layer = state.0.lock().map_err(|error| error.to_string())?.take();
+    let Some(layer) = layer else {
+        return Ok(());
+    };
+
+    let quick_result = window.set_always_on_top(false);
+    let floating_result = app
+        .get_webview_window("floating")
+        .ok_or_else(|| "悬浮窗尚未创建".to_owned())
+        .and_then(|floating| {
+            floating
+                .set_always_on_top(layer.floating_was_topmost)
+                .map_err(|error| error.to_string())
+        });
+    let _ = window.emit("quick-add-closed", ());
+    if was_focused {
+        if let Some(previous) = layer
+            .previous_focus
+            .and_then(|label| app.get_webview_window(label))
+        {
+            if previous.is_visible().unwrap_or(false) {
+                let _ = previous.set_focus();
+            }
         }
+    }
+    quick_result.map_err(|error| error.to_string())?;
+    floating_result
+}
+
+fn show_main(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("floating") {
+        let _ = window.hide();
+    }
+    if let Err(error) = hide_quick_add(app) {
+        eprintln!("无法关闭快捷新增窗口：{error}");
     }
     emit_floating_visibility(app);
     if let Some(window) = app.get_webview_window("main") {
@@ -155,13 +199,46 @@ fn show_floating(app: &tauri::AppHandle) {
     }
     emit_floating_visibility(app);
 }
-fn show_quick_add(app: &tauri::AppHandle) {
-    let _ = app.emit_to("quick-add", "new-task", ());
-    if let Some(window) = app.get_webview_window("quick-add") {
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
+fn show_quick_add(app: &tauri::AppHandle) -> Result<(), String> {
+    let window = app
+        .get_webview_window("quick-add")
+        .ok_or("快捷新增窗口尚未创建")?;
+    if window.is_visible().map_err(|error| error.to_string())? {
+        // A repeated shortcut brings the existing draft forward.
+        return window
+            .unminimize()
+            .and_then(|_| window.set_focus())
+            .map_err(|error| error.to_string());
     }
+    let floating = app.get_webview_window("floating").ok_or("悬浮窗尚未创建")?;
+    let state = app.state::<QuickAddLayer>();
+    let mut active = state.0.lock().map_err(|error| error.to_string())?;
+    if active.is_none() {
+        let previous_focus = ["floating", "main"].into_iter().find(|label| {
+            app.get_webview_window(label)
+                .is_some_and(|window| window.is_focused().unwrap_or(false))
+        });
+        *active = Some(LayerBeforeQuickAdd {
+            floating_was_topmost: floating
+                .is_always_on_top()
+                .map_err(|error| error.to_string())?,
+            previous_focus,
+        });
+    }
+    drop(active);
+
+    // Leave floating visibility and geometry under the user's control.
+    if let Err(error) = floating
+        .set_always_on_top(false)
+        .and_then(|_| window.set_always_on_top(true))
+        .and_then(|_| window.show())
+        .and_then(|_| window.unminimize())
+    {
+        let _ = hide_quick_add(app);
+        return Err(error.to_string());
+    }
+    let _ = app.emit_to("quick-add", "new-task", ());
+    window.set_focus().map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -1248,8 +1325,14 @@ fn show_main_window(app: tauri::AppHandle) {
 }
 #[tauri::command]
 fn request_new_task(app: tauri::AppHandle) -> Result<(), String> {
-    show_quick_add(&app);
-    Ok(())
+    show_quick_add(&app)
+}
+#[tauri::command]
+fn close_quick_add(window: tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() != "quick-add" {
+        return Err("只允许从快捷新增窗口关闭本窗口".into());
+    }
+    hide_quick_add(window.app_handle())
 }
 
 #[tauri::command]
@@ -1355,6 +1438,7 @@ pub fn run() {
     let setup_gate = host_gate.clone();
     tauri::Builder::default()
         .manage(UiScaleState(Mutex::new(1.)))
+        .manage(QuickAddLayer::default())
         .manage(contact_association_ui::AssociationReceipts::default())
         .manage(recommended_font::FontManager::default())
         .register_uri_scheme_protocol("recommended-font", |context, request| {
@@ -1374,7 +1458,9 @@ pub fn run() {
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _, event| {
                     if event.state == ShortcutState::Pressed {
-                        show_quick_add(app);
+                        if let Err(error) = show_quick_add(app) {
+                            eprintln!("无法打开快捷新增窗口：{error}");
+                        }
                     }
                 })
                 .build(),
@@ -1526,7 +1612,9 @@ pub fn run() {
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "open" => show_main(app),
                     "add" => {
-                        show_quick_add(app);
+                        if let Err(error) = show_quick_add(app) {
+                            eprintln!("无法打开快捷新增窗口：{error}");
+                        }
                     }
                     "floating" => show_floating(app),
                     "backup" => {
@@ -1568,8 +1656,9 @@ pub fn run() {
             if window.label() == "quick-add" {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
-                    let _ = window.emit("quick-add-closed", ());
-                    let _ = window.hide();
+                    if let Err(error) = hide_quick_add(window.app_handle()) {
+                        eprintln!("无法关闭快捷新增窗口：{error}");
+                    }
                 }
             }
             if window.label() == "update-progress" {
@@ -1680,6 +1769,7 @@ pub fn run() {
             resize_floating,
             show_main_window,
             request_new_task,
+            close_quick_add,
             global_shortcut_available,
             set_global_shortcut,
             save_chart_export,
