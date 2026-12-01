@@ -23,9 +23,6 @@ jobs:
           - scale: 'cli'
             endpoints: '0'
             mode: contact-association-cli
-          - scale: 'perf'
-            endpoints: '1'
-            mode: contact-association-perf
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7

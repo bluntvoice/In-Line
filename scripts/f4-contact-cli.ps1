@@ -35,7 +35,8 @@ function A-Cli {
   $capRaw=& $cli capabilities --profile $profile --format json
   $exit=$LASTEXITCODE
   $cap=$capRaw|ConvertFrom-Json
-  if($exit -ne 0 -or $cap.status -ne 'ok' -or $cap.data.mcpVersion -ne 1 -or $cap.data.schemaVersion -ne 16 -or !$cap.data.permissions.write -or $cap.data.permissions.fullRead){throw "CLI capability mismatch ($exit) $($cap.error.code)"}
+  $caps=$cap.data.capabilities
+  if($exit -ne 0 -or $cap.status -ne 'ok' -or $caps.mcpVersion -ne 1 -or $caps.schemaVersion -ne 16 -or !$cap.data.connectionVerified -or !$caps.permissions.write -or $caps.permissions.fullRead){throw "CLI capability mismatch ($exit) $($cap.error.code)"}
   $args=@{idempotencyKey='f4-installed-cli-privacy';reason='命令行合成备份验收';intent=@{summary='命令行合成备份验收';explicitUserRequest=$true;confirmedRealWork=$true}}|ConvertTo-Json -Depth 6 -Compress
   $OutputEncoding=[Text.UTF8Encoding]::new($false)
   $raw=$args | & $cli data backup --profile $profile --format json --execute --input -
@@ -62,7 +63,7 @@ function A-Cli {
   if(@(Get-ChildItem -LiteralPath $directory -File).Count -ne 1){throw 'Extra CLI artifacts or temporary residue'}
   [ordered]@{
     status='PASS';protocol=1;schema=16;rows=7;privateRows=0;privateSourceVerified=$true;
-    toolCount=$cap.data.tools.Count;buildCommit=$cap.data.commit;readWriteGranted=$true;
+    toolCount=$caps.tools.Count;buildCommit=$caps.commit;readWriteGranted=$true;
     integrity='ok';foreignKeyViolations=0;replay=$true;sha256=(Get-FileHash -LiteralPath $file).Hash;
     bytes=(Get-Item -LiteralPath $file).Length
   }|ConvertTo-Json|Set-Content -LiteralPath "$Output/cli-backup-report.json" -Encoding utf8

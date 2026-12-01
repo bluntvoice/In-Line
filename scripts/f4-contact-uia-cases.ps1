@@ -245,43 +245,68 @@ function A-Entries {
     A-Expect $sql '[[1]]'
     Click '^待办队列(?:\s+\d+)?$'
   }
-  A-Step 'installed-global-shortcut-and-live-setting-propagation' {
+
+  A-Step 'installed-global-shortcut' {
     $main=$window
     [void][InlineUiWindow]::SetForegroundWindow($main)
+    [Windows.Forms.SendKeys]::SendWait('%i')
+    $window=A-Window '新增取号｜In Line'
+    [void](Get-Control '^(一句话说明|事项标题)' 'Edit')
+    A-Pick '对接人' '李四';A-WaitSuggestion '风控部'
+    Screen 'installed-quick-default-bounds'
+    A-Title '全局快捷取号合成事项'
+    Click '^保存并取号$'
+    $end=[datetime]::UtcNow.AddSeconds(10)
+    while([InlineUiWindow]::IsWindowVisible($window) -and [datetime]::UtcNow -lt $end){Start-Sleep -Milliseconds 120}
+    if([InlineUiWindow]::IsWindowVisible($window)){throw 'Shortcut form did not close after save'}
+    A-Expect "SELECT count(*) FROM tasks WHERE title='全局快捷取号合成事项'" '[[1]]'
+  }
+  A-Step 'installed-live-setting-propagation' {
+    $main=$window
+    [void][InlineUiWindow]::SetForegroundWindow($main)
+    if(A-Has '^保存并取号$'){Click '^取消$';A-FormClosed}
+    Click '^软件设置$'
+    A-Toggle $true $true
     [Windows.Forms.SendKeys]::SendWait('%i')
     $quick=A-Window '新增取号｜In Line'
     $window=$quick
     [void](Get-Control '^(一句话说明|事项标题)' 'Edit')
     A-Pick '对接人' '李四';A-WaitSuggestion '风控部'
-    Screen 'installed-quick-default-bounds'
+    Write-Host 'Existing quick form holds both automatic departments'
     $window=$main
-    Click '^软件设置$';A-Toggle $true $false
+    [void][InlineUiWindow]::SetForegroundWindow($main)
+    if(A-Has '^保存并取号$'){Click '^取消$';A-FormClosed}
+    A-Toggle $true $false
+    A-Expect 'SELECT enabled FROM f4_settings' '[[0]]'
     $window=$quick
-    Start-Sleep -Milliseconds 250
+    [void][InlineUiWindow]::SetForegroundWindow($quick)
+    Start-Sleep -Milliseconds 400
+    [void](Get-Control (A-Chip '对接人' '李四') 'Button')
+    [void](Get-Control (A-Chip '部门 / 团队' '风控部') 'Button')
     Click (A-Chip '对接人' '李四')
     [void](Get-Control (A-Chip '部门 / 团队' '风控部') 'Button')
     [void](Get-Control (A-Chip '部门 / 团队' '海运业务部') 'Button')
+    Write-Host 'Disabled quick form has retained the departments after removing the contact'
     A-Pick '对接人' '张三'
     Click (A-Chip '部门 / 团队' '风控部')
     Click (A-Chip '部门 / 团队' '海运业务部')
     A-NoSuggestion
     $window=$main
+    [void][InlineUiWindow]::SetForegroundWindow($main)
     A-Toggle $false $true
+    A-Expect 'SELECT enabled FROM f4_settings' '[[1]]'
     $window=$quick
+    [void][InlineUiWindow]::SetForegroundWindow($quick)
     A-NoSuggestion
     A-Pick '对接人' '李四';A-WaitSuggestion '风控部'
-    A-Title '全局快捷取号合成事项'
-    Click '^保存并取号$'
-    $end=[datetime]::UtcNow.AddSeconds(10)
-    while([InlineUiWindow]::IsWindowVisible($quick) -and [datetime]::UtcNow -lt $end){Start-Sleep -Milliseconds 120}
-    if([InlineUiWindow]::IsWindowVisible($quick)){throw 'Shortcut form did not close after save'}
-    $window=$main
-    A-Expect "SELECT count(*) FROM tasks WHERE title='全局快捷取号合成事项'" '[[1]]'
+    Screen 'installed-quick-setting-restored'
+    Click '^取消$'
   }
   A-Step 'installed-floating-new-task-routing' {
     $main=$window
     $floating=[InlineUiWindow]::ProductWindow([uint32]$process.Id,'In Line 悬浮窗')
     if($floating -eq [IntPtr]::Zero){
+      Click '^软件设置$'
       Click '^显示桌面悬浮窗$' 'CheckBox|Button'
       $floating=A-Window 'In Line 悬浮窗'
     }
