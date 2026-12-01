@@ -6,7 +6,7 @@ param(
     [Parameter(Mandatory)][string]$OutputDirectory
 )
 $ErrorActionPreference='Stop'
-if($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or $env:GITHUB_REPOSITORY -ne 'bluntvoice/In-Line' -or $env:GITHUB_REF -ne 'refs/heads/diagnostics/v050-contact-association-native-20261130'){
+if($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or $env:GITHUB_REPOSITORY -ne 'bluntvoice/In-Line' -or $env:GITHUB_REF -ne 'refs/heads/diagnostics/v050-contact-association-r1-native-20261201'){
     throw 'Install validation requires the pinned hosted Windows workflow'
 }
 if((git rev-parse HEAD) -ne $env:GITHUB_SHA -or (git status --porcelain)){throw 'Harness checkout mismatch'}
@@ -18,14 +18,14 @@ $lab=Join-Path $env:RUNNER_TEMP ('inline-r2-installed-'+[guid]::NewGuid().ToStri
 $install=Join-Path $lab 'installed'
 $download=Join-Path $lab 'download'
 $output=[IO.Path]::GetFullPath($OutputDirectory)
-$artifactName='native-nsis-package'
+$artifactName="In-Line-dev-windows-x64-$Commit"
 $metadata=$null
 $deadline=[datetime]::UtcNow.AddMinutes(16)
 do{
     $raw=gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$BuildRun"
     if($LASTEXITCODE){throw 'Cannot read exact development build'}
     $metadata=$raw | ConvertFrom-Json
-    if($metadata.head_sha -ne 'bb19f1b5cc9e34e26dc67f57bf5a0030b049a983' -or $metadata.head_branch -ne $BuildBranch -or $metadata.path -ne '.github/workflows/native-nsis-acceptance.yml' -or $metadata.event -ne 'workflow_dispatch'){
+    if($metadata.head_sha -ne $env:GITHUB_SHA -or $metadata.head_branch -ne $BuildBranch -or $metadata.path -ne '.github/workflows/v050-contact-association-native.yml' -or $metadata.event -ne 'push'){
         throw 'Development build does not match the admitted branch and commit'
     }
     $jobs=gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$BuildRun/jobs" | ConvertFrom-Json
@@ -40,7 +40,7 @@ if($package.Count -ne 1 -or $package[0].conclusion -ne 'success'){throw 'Bounded
 [void][IO.Directory]::CreateDirectory($install)
 gh run download $BuildRun --repo $env:GITHUB_REPOSITORY --name $artifactName --dir $download
 if($LASTEXITCODE){throw 'Could not retrieve pinned installer artifact'}
-$exe=@(Get-ChildItem -LiteralPath $download -Recurse -File -Filter 'candidate.exe')
+$exe=@(Get-ChildItem -LiteralPath $download -Recurse -File -Filter '*-setup.exe')
 $verify=@(Get-ChildItem -LiteralPath $download -Recurse -File -Filter 'installer-verification.json')
 $payload=@(Get-ChildItem -LiteralPath $download -Recurse -File -Filter 'installer-payload.json')
 if($exe.Count -ne 1 -or $verify.Count -ne 1 -or $payload.Count -ne 1){throw 'Unexpected installer evidence set'}
@@ -63,6 +63,7 @@ try{
         if($hash -ne $items[0].sha256){throw "Installed $name differs from the verified payload"}
         $evidence.payload+=@{name=$name;sha256=$hash}
     }
+    $env:F4_PRODUCT_COMMIT=$Commit
     Remove-Item Env:GH_TOKEN -ErrorAction SilentlyContinue
     $ps=(Get-Process -Id $PID).Path
     & $ps -NoProfile -STA -File (Join-Path $PSScriptRoot 'f4-contact-uia.ps1') -Exe (Join-Path $install 'in-line.exe') -Output $output

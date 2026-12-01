@@ -129,7 +129,7 @@ try {
   child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
   assert.equal((await rpc("tools/list",{})).tools.length,16);
   const caps=await call("get_capabilities");
-  assert.equal(caps.commit,"c184ca053840946952e6eae0050eb08099ad436a");
+  assert.equal(caps.commit,process.env.F4_PRODUCT_COMMIT);
   assert.equal(caps.mcpVersion,1);
   assert.equal(caps.schemaVersion,16);
   assert.equal(caps.permissions.fullRead,false);
@@ -151,6 +151,8 @@ try {
   const replay=await call("manage_business_data",args);
   assert.equal(replay.artifactName,result.artifactName);
   assert.equal(replay.auditId,result.auditId);
+  assert.equal(replay.verificationStatus,"verified_after_commit");
+  assert.equal(Object.hasOwn(replay,"contentHash"),false);
   assert.equal(replay.replayed,true);
   const file=join(artifactDir,result.artifactName);
   assert.deepEqual(await read(counts,file),[tables.map(()=>0)]);
@@ -171,7 +173,8 @@ try {
   assert.deepEqual(residue,[]);
 
   const candidates=[...observed].filter(entry=>!entry.endsWith(":"+result.artifactName)&&/\.(db|sqlite|partial|tmp)(-|$)/i.test(entry));
-  const unexpected=candidates.filter(entry=>entry!=="1:"+result.artifactName+"-journal");
+    const permitted=["-journal",".partial",".partial-journal"].map(suffix=>"1:"+result.artifactName+suffix);
+  const unexpected=candidates.filter(entry=>!permitted.includes(entry));
   assert.deepEqual(unexpected,[]);
   const inspected=await Promise.all(candidates.map(async entry=>await scans.get(entry)));
   assert.deepEqual([...matches],[]);

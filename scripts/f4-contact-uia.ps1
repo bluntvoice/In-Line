@@ -1,6 +1,6 @@
 param([Parameter(Mandatory)][string]$Exe,[Parameter(Mandatory)][string]$Output)
 $ErrorActionPreference='Stop'
-if($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or $env:GITHUB_REPOSITORY -ne 'bluntvoice/In-Line' -or $env:GITHUB_REF -ne 'refs/heads/diagnostics/v050-contact-association-native-20261130'){throw 'Native UIA requires the pinned hosted workflow'}
+if($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows' -or $env:GITHUB_REPOSITORY -ne 'bluntvoice/In-Line' -or $env:GITHUB_REF -ne 'refs/heads/diagnostics/v050-contact-association-r1-native-20261201'){throw 'Native UIA requires the pinned hosted workflow'}
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,System.Windows.Forms,System.Drawing
 Add-Type -TypeDefinition @'
 using System;
@@ -349,6 +349,21 @@ try {
 
 
 
+  if($env:F4_R1_MODE -eq 'contact-r1-window-layers'){
+    . (Join-Path $PSScriptRoot 'f4-r1-uia-support.ps1')
+    . (Join-Path $PSScriptRoot 'f4-contact-uia-cases.ps1')
+    . (Join-Path $PSScriptRoot 'f4-r1-window-layers.ps1')
+    try {
+      if($env:F4_R2_SCALE -eq '125'){[void](Set-HostedDisplayScale 125)}
+      [void][InlineUiWindow]::ShowWindow($window,3)
+      W-Coordinates
+    } finally {
+      if($env:F4_R2_SCALE -eq '125' -and [InlineUiWindow]::GetDpiForWindow($window) -eq 120){
+        [void](Set-HostedDisplayScale 100)
+      }
+    }
+    exit 0
+  }
   if($env:F4_R1_MODE -eq 'contact-association-cli'){
     . (Join-Path $PSScriptRoot 'f4-r1-uia-support.ps1')
     . (Join-Path $PSScriptRoot 'f4-contact-uia-cases.ps1')

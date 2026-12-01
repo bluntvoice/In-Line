@@ -36,7 +36,7 @@ function A-Cli {
   $exit=$LASTEXITCODE
   $cap=$capRaw|ConvertFrom-Json
   $caps=$cap.data.capabilities
-  if($exit -ne 0 -or $cap.status -ne 'ok' -or $caps.mcpVersion -ne 1 -or $caps.schemaVersion -ne 16 -or !$cap.data.connectionVerified -or !$caps.permissions.write -or $caps.permissions.fullRead){throw "CLI capability mismatch ($exit) $($cap.error.code)"}
+  if($exit -ne 0 -or $cap.status -ne 'ok' -or $caps.mcpVersion -ne 1 -or $caps.schemaVersion -ne 16 -or $caps.commit -ne $env:F4_PRODUCT_COMMIT -or !$cap.data.connectionVerified -or !$caps.permissions.write -or $caps.permissions.fullRead){throw "CLI capability mismatch ($exit) $($cap.error.code)"}
   $args=@{idempotencyKey='f4-installed-cli-privacy';reason='命令行合成备份验收';intent=@{summary='命令行合成备份验收';explicitUserRequest=$true;confirmedRealWork=$true}}|ConvertTo-Json -Depth 6 -Compress
   $OutputEncoding=[Text.UTF8Encoding]::new($false)
   $raw=$args | & $cli data backup --profile $profile --format json --execute --input -
@@ -62,19 +62,75 @@ function A-Cli {
   $replayExit=$LASTEXITCODE
   $replay=$raw|ConvertFrom-Json
   $sameReplay=$replay.status -eq 'ok' -and $replay.data.replayed -eq $true -and $replay.data.artifactName -eq $name -and $replay.data.auditId -eq $receipt.data.auditId
+  if($replayExit -ne 0 -or !$sameReplay -or $replay.data.verificationStatus -ne 'verified_after_commit' -or $null -ne $replay.data.contentHash){
+    throw "Verified installed CLI replay failed ($replayExit)"
+  }
+  $table=$args | & $cli data backup --profile $profile --format table --execute --input -
+  if($LASTEXITCODE -ne 0 -or (($table -join [char]10) -notmatch 'verified_after_commit') -or (($table -join [char]10) -notmatch [regex]::Escape($name))){
+    throw 'CLI table mode does not agree with JSON'
+  }
+  $conflict=$args|ConvertFrom-Json
+  $conflict.reason='同一键的不同合成请求'
+  $bad=($conflict|ConvertTo-Json -Depth 6 -Compress) | & $cli data backup --profile $profile --format json --execute --input -
+  $badExit=$LASTEXITCODE
+  if($badExit -ne 5 -or ($bad|ConvertFrom-Json).error.code -ne 'idempotency_conflict'){throw "CLI conflict was not rejected ($badExit)"}
+  $held=Join-Path $directory 'synthetic-held-r1.db.hold'
+  Move-Item -LiteralPath $file -Destination $held
+  try{
+    $missing=$args | & $cli data backup --profile $profile --format json --execute --input -
+    $missingExit=$LASTEXITCODE
+    if($missingExit -ne 9 -or ($missing|ConvertFrom-Json).error.code -ne 'result_unknown' -or (Test-Path -LiteralPath $file)){
+      throw "CLI missing artifact was not left unknown ($missingExit)"
+    }
+  }finally{Move-Item -LiteralPath $held -Destination $file}
+  $original=[IO.File]::ReadAllBytes($file)
+  try{
+    [IO.File]::WriteAllText($file,'synthetic malformed fixture',[Text.UTF8Encoding]::new($false))
+    $corrupt=$args | & $cli data backup --profile $profile --format json --execute --input -
+    $corruptExit=$LASTEXITCODE
+    if($corruptExit -ne 9 -or ($corrupt|ConvertFrom-Json).error.code -ne 'result_unknown'){
+      throw "CLI corrupt artifact was not left unknown ($corruptExit)"
+    }
+  }finally{[IO.File]::WriteAllBytes($file,$original)}
+  A-Expect "SELECT count(*) FROM mcp_ai_audit WHERE action='backup'" '[[1]]'
+  A-Expect 'SELECT count(*) FROM f4_pauses' '[[1]]'
+  A-Expect 'SELECT enabled FROM f4_settings' '[[0]]'
   $readback=& $cli receipt get --kind artifact --idempotency-key 'f4-installed-cli-privacy' --profile $profile --format json
   $readbackExit=$LASTEXITCODE
   $ledger=$readback|ConvertFrom-Json
   if($readbackExit -ne 0 -or $ledger.status -ne 'ok' -or !$ledger.data.readOnly -or $ledger.data.artifactContentsReturned -ne $false -or $ledger.data.ledgerStatus -ne 'complete' -or $ledger.data.receipt.auditId -ne $receipt.data.auditId -or $ledger.data.receipt.artifactName -ne $name){throw 'CLI metadata-only original receipt did not resolve'}
   if(@(Get-ChildItem -LiteralPath $directory -File).Count -ne 1){throw 'Extra CLI artifacts or temporary residue'}
   if((Get-FileHash -LiteralPath $file).Hash -ne $sourceHash){throw 'CLI replay changed the original artifact'}
-  $status=if($replayExit -eq 0 -and $sameReplay){'PASS'}else{'FAIL'}
+  $exportArgs=$args|ConvertFrom-Json -AsHashtable
+  $exportArgs.idempotencyKey='f4-installed-export-r1'
+  $exportArgs.reason='命令行合成导出验收'
+  $exportArgs.format='json'
+  $exportArgs.projection=@('id','title')
+  $exportBody=$exportArgs|ConvertTo-Json -Depth 6 -Compress
+  $exportRaw=$exportBody | & $cli data export --profile $profile --format json --execute --input -
+  $exportExit=$LASTEXITCODE
+  $export=$exportRaw|ConvertFrom-Json
+  if($exportExit -ne 0 -or $export.status -ne 'ok' -or $export.data.artifactName -notmatch '^export-mcp-[a-f0-9]+\.json$'){
+    throw "CLI export failed ($exportExit)"
+  }
+  $exportFile=Join-Path $directory $export.data.artifactName
+  $exportHash=(Get-FileHash -LiteralPath $exportFile).Hash
+  $exportRaw=$exportBody | & $cli data export --profile $profile --format json --execute --input -
+  $exportExit=$LASTEXITCODE
+  $exportReplay=$exportRaw|ConvertFrom-Json
+  if($exportExit -ne 0 -or !$exportReplay.data.replayed -or $exportReplay.data.verificationStatus -ne 'verified_after_commit' -or
+     $exportReplay.data.artifactName -ne $export.data.artifactName -or $exportReplay.data.auditId -ne $export.data.auditId -or
+     (Get-FileHash -LiteralPath $exportFile).Hash -ne $exportHash){
+    throw "CLI export replay failed ($exportExit)"
+  }
+  A-Expect "SELECT count(*) FROM mcp_ai_audit WHERE action='export'" '[[1]]'
+  $status='PASS'
   [ordered]@{
     status=$status;initialBackup='PASS';protocol=1;schema=16;rows=7;privateRows=0;privateSourceVerified=$true;
     toolCount=$caps.tools.Count;buildCommit=$caps.commit;readWriteGranted=$true;
     integrity='ok';foreignKeyViolations=0;replaySameResult=$sameReplay;replayExitCode=$replayExit;
     replayStatus=$replay.status;replayVerification=$replay.data.verificationStatus;ledgerReadBack='PASS';
-    artifactCount=1;sha256=$sourceHash;bytes=(Get-Item -LiteralPath $file).Length
+    artifactCount=1;tableReplay='PASS';conflictExit=$badExit;missingExit=$missingExit;corruptExit=$corruptExit;exportReplay='PASS';sha256=$sourceHash;bytes=(Get-Item -LiteralPath $file).Length
   }|ConvertTo-Json|Set-Content -LiteralPath "$Output/cli-backup-report.json" -Encoding utf8
 }
 function A-ReimportCli([string]$source,[string]$hash) {
