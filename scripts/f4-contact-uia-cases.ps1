@@ -8,13 +8,28 @@ function A-Expect([string]$sql,[string]$expected,[string]$path=$db){
   $observed=A-Read $sql $path
   if($observed -ne $expected){throw "Unexpected SQLite readback: $observed; expected $expected"}
 }
-function A-Chip([string]$field,[string]$name){'^'+[regex]::Escape(([string][char]0x79fb+[char]0x9664+$field+[char]0x201c+$name+[char]0x201d))+'$'}
+function A-Chip([string]$field,[string]$name){'^'+[regex]::Escape(('移除'+$field+[char]0x201c+$name+[char]0x201d))+'$'}
 function A-Has([string]$pattern){
   @((Children)|Where-Object {try{$_.Current.Name -match $pattern -and !$_.Current.IsOffscreen}catch{$false}}).Count -gt 0
 }
 function A-Pick([string]$field,[string]$value){
   $kind=[regex]::Escape($field)
-  $node=Get-Control ("^(?:输入或选择$kind(?:\s|$)|$kind\s*\*)") 'ComboBox'
+$label=$kind+'\s*\*'
+  $node=$null
+  $inField=$false
+  foreach($item in (Children)){
+    $current=$item.Current
+    if($current.IsOffscreen){continue}
+    if($current.ControlType -eq [Windows.Automation.ControlType]::Text -and $current.Name -match ('^'+$label+'$')){
+      $inField=$true
+      continue
+    }
+    if($inField -and $current.IsEnabled -and $current.ControlType -eq [Windows.Automation.ControlType]::ComboBox){
+      $node=$item
+      break
+    }
+  }
+  if(!$node){throw "No visible input after the label: $field"}
   Set-InputFocus $node
   [Windows.Forms.Clipboard]::SetText($value)
   [Windows.Forms.SendKeys]::SendWait('^a')
@@ -52,7 +67,7 @@ function A-NoSuggestion([string]$dep='海运业务部'){
   if(A-Has (A-Chip '部门 / 团队' $dep)){throw "Unexpected automatic department: $dep"}
 }
 function A-Toggle([bool]$expected,[bool]$new){
-  $node=Get-Control '^对接人智能关联$' 'CheckBox'
+  $node=Get-Control '^对接人智能关联$' 'CheckBox|Button'
   $toggle=$node.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern)
   $before=$toggle.Current.ToggleState -eq [Windows.Automation.ToggleState]::On
   if($before -ne $expected){throw 'Unexpected initial switch state'}
@@ -150,6 +165,30 @@ function A-After {
     }
     A-New;A-Pick '对接人' '张三';A-WaitSuggestion;A-Cancel
     @{positive=3}
+  }
+
+  A-Step 'native-nonempty-three-replays' {
+    $p=Join-Path (Split-Path $db) 'backups'
+    $manual=Get-ChildItem -LiteralPath $p -Filter '*-manual.db' -File | Select-Object -First 1
+    $source=Join-Path $lab 'preserved-manual.db'
+    Copy-Item -LiteralPath $manual.FullName -Destination $source
+    $sourceHash=(Get-FileHash -LiteralPath $source).Hash
+    $counts='SELECT (SELECT count(*) FROM tasks),(SELECT count(*) FROM f4_task_samples),(SELECT count(*) FROM f4_evidence WHERE matched=1)'
+    $before=A-Read $counts
+    Click '^软件设置$'
+    for($pass=1;$pass -le 3;$pass++){
+      Click '^导入并恢复$'
+      Dialog 'open' $source
+      Confirm-RestoreDialog
+      [void](Get-Control '刚刚导入')
+      A-Expect $counts $before
+      if((Get-FileHash -LiteralPath $source).Hash -ne $sourceHash){throw 'Source digest changed'}
+      Screen "native-association-replay-$pass"
+      Click '^关闭通知$'
+    }
+    Click '^待办队列(?:\s+\d+)?$'
+    A-New;A-Pick '对接人' '张三';A-WaitSuggestion;A-Cancel
+    @{replays=3;sourceSha256=$sourceHash;retained=$before}
   }
   A-Step 'future-and-existing-task-edit' {
     A-New

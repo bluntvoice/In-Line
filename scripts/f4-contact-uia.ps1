@@ -346,6 +346,18 @@ try {
   $productRoot=[Windows.Automation.AutomationElement]::FromHandle($window)
   "F4_UIA selected product title=$($productRoot.Current.Name) descendants=$(@(Children).Count)"
   try{Screen 'first-visible-window'}catch{"First native screenshot unavailable: $($_.Exception.Message)"}
+
+  if($env:F4_R1_MODE -eq 'contact-association-perf'){
+    $env:F4_SYNTHETIC_ID=$localClient
+    $env:F4_SYNTHETIC_TOKEN=$localToken
+    try {
+      & node (Join-Path $PSScriptRoot 'f4-contact-mcp-perf.mjs') $Exe $db $lab $Output $process.Id (Get-Process -Id $PID).Path
+      if($LASTEXITCODE){throw 'Installed endpoint resource test failed'}
+    } finally {
+      Remove-Item Env:F4_SYNTHETIC_ID,Env:F4_SYNTHETIC_TOKEN -ErrorAction SilentlyContinue
+    }
+    exit 0
+  }
   if($env:F4_R1_MODE -eq 'contact-association'){
     $expected=if($env:F4_R2_SCALE -eq '125'){120}else{96}
     $env:F4_NATIVE_LAB=$lab
