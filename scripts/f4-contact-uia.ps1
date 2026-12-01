@@ -355,6 +355,27 @@ try {
     . (Join-Path $PSScriptRoot 'f4-contact-cli.ps1')
     [void][InlineUiWindow]::ShowWindow($window,3)
     A-Cli
+
+    $cliResult=Get-Content -LiteralPath "$Output/cli-backup-report.json" -Raw | ConvertFrom-Json
+    $source=@(Get-ChildItem -LiteralPath (Join-Path (Split-Path $db) 'backups/mcp-created') -File -Filter '*.db')
+    if($source.Count -ne 1){throw 'Expected the sole verified CLI artifact'}
+    if(!$process.HasExited){$process.Kill($true);[void]$process.WaitForExit(10000)}
+    if(!$process.HasExited){throw 'First synthetic app still owns database'}
+    $previous=Join-Path $lab 'preserved-source-profile'
+    [void][IO.Directory]::CreateDirectory($previous)
+    foreach($leaf in $db,($db+'-wal'),($db+'-shm'),($db+'-journal')){
+      if(Test-Path -LiteralPath $leaf -PathType Leaf){Move-Item -LiteralPath $leaf -Destination $previous}
+    }
+    $process=[Diagnostics.Process]::Start($info)
+    $ticks=$process.StartTime.ToUniversalTime().Ticks
+    $stdout=$process.StandardOutput.ReadToEndAsync()
+    $stderr=$process.StandardError.ReadToEndAsync()
+    $window=A-Window 'In Line｜排着呢'
+    if($process.SessionId -ne $pidSession -or [InlineUiWindow]::GetDpiForWindow($window) -ne 96){throw 'Portable import runner window mismatch'}
+    [void][InlineUiWindow]::ShowWindow($window,3)
+    A-ReimportCli $source[0].FullName $cliResult.sha256
+    if($cliResult.status -ne 'PASS'){throw "CLI replay failed original result contract (exit $($cliResult.replayExitCode)); read-only receipt and artifact verified"}
+
     exit 0
   }
   if($env:F4_R1_MODE -eq 'contact-association-entries'){

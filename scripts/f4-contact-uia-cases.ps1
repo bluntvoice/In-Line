@@ -221,6 +221,7 @@ function A-Entries {
     Click '^软件设置$';A-Toggle $true $false
     Click '^待办队列(?:\s+\d+)?$'
     for($i=1;$i -le 5;$i++){A-Manual "资质审批组合 $i" '李四' @('海运业务部','风控部')}
+    for($i=1;$i -le 5;$i++){A-Manual "回款核验历史 $i" '王五' @('财务部')}
     A-Expect "SELECT count(*) FROM f4_task_samples WHERE contact='李四'" '[[5]]'
     Click '^软件设置$';A-Toggle $false $true
     Click '^待办队列(?:\s+\d+)?$'
@@ -287,18 +288,17 @@ function A-Entries {
     [void](Get-Control (A-Chip '部门 / 团队' '风控部') 'Button')
     [void](Get-Control (A-Chip '部门 / 团队' '海运业务部') 'Button')
     Write-Host 'Disabled quick form has retained the departments after removing the contact'
-    A-Pick '对接人' '张三'
-    Click (A-Chip '部门 / 团队' '风控部')
-    Click (A-Chip '部门 / 团队' '海运业务部')
-    A-NoSuggestion
+    A-Pick '对接人' '王五'
+    A-NoSuggestion '财务部'
     $window=$main
     [void][InlineUiWindow]::SetForegroundWindow($main)
     A-Toggle $false $true
     A-Expect 'SELECT enabled FROM f4_settings' '[[1]]'
     $window=$quick
     [void][InlineUiWindow]::SetForegroundWindow($quick)
-    A-NoSuggestion
-    A-Pick '对接人' '李四';A-WaitSuggestion '风控部'
+    A-NoSuggestion '财务部'
+    Click (A-Chip '对接人' '王五')
+    A-Pick '对接人' '王五';A-WaitSuggestion '财务部'
     Screen 'installed-quick-setting-restored'
     Click '^取消$'
   }
@@ -316,7 +316,12 @@ function A-Entries {
     [void](Get-Control '^(一句话说明|事项标题)' 'Edit')
     A-Pick '对接人' '李四'; A-WaitSuggestion '风控部'
     Screen 'installed-floating-to-quick'
-    Click '^取消$'
+    A-Title '悬浮入口合成事项'
+    Click '^保存并取号$'
+    $end=[datetime]::UtcNow.AddSeconds(10)
+    while([InlineUiWindow]::IsWindowVisible($window) -and [datetime]::UtcNow -lt $end){Start-Sleep -Milliseconds 120}
+    if([InlineUiWindow]::IsWindowVisible($window)){throw 'Floating-route form did not close after save'}
+    A-Expect "SELECT count(*) FROM tasks WHERE title='悬浮入口合成事项'" '[[1]]'
     $window=$main
     @{route='floating to quick-add';dpi=[InlineUiWindow]::GetDpiForWindow($main)}
   }
