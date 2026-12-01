@@ -82,14 +82,11 @@ impl Database {
     fn open_root(root: PathBuf) -> Result<Self, String> {
         fs::create_dir_all(&root).map_err(display_error)?;
         let path = root.join("inline.db");
+        let existed = path.exists();
+        let mut connection = Self::connect(&path)?;
         let backup_dir = root.join("backups");
         fs::create_dir_all(&backup_dir).map_err(display_error)?;
         Self::normalize_backup_names(&backup_dir)?;
-        let existed = path.exists();
-        let mut connection = Self::connect(&path)?;
-        if existed && Self::schema_version(&connection)? > DATABASE_SCHEMA_VERSION {
-            return Err("数据库版本高于本程序，请升级软件；未执行迁移".into());
-        }
         if existed && Self::schema_version(&connection)? < DATABASE_SCHEMA_VERSION {
             Self::check_integrity(&connection)?;
             let backup = backup_dir.join(Self::backup_name("before-migration"));
@@ -153,7 +150,7 @@ impl Database {
         connection
             .execute_batch("PRAGMA query_only=ON; PRAGMA busy_timeout=5000;")
             .map_err(display_error)?;
-        if Self::schema_version(&connection)? < DATABASE_SCHEMA_VERSION {
+        if Self::supported_schema_version(&connection)? < DATABASE_SCHEMA_VERSION {
             return Err("数据库版本过旧，请先启动 In Line 完成升级".into());
         }
         let backup_dir = path.parent().ok_or("数据库路径无效")?.join("backups");
@@ -172,9 +169,11 @@ impl Database {
 
     #[cfg(any(test, debug_assertions))]
     pub fn open_at(path: PathBuf) -> Result<Self, String> {
-        let backup_dir = path.parent().unwrap().join("backups");
-        fs::create_dir_all(&backup_dir).map_err(display_error)?;
+        let root = path.parent().unwrap();
+        fs::create_dir_all(root).map_err(display_error)?;
+        let backup_dir = root.join("backups");
         let mut connection = Self::connect(&path)?;
+        fs::create_dir_all(&backup_dir).map_err(display_error)?;
         Self::migrate(&mut connection)?;
         Ok(Self {
             backup_dir,
@@ -186,12 +185,21 @@ impl Database {
 
     fn connect(path: &Path) -> Result<Connection, String> {
         let connection = Connection::open(path).map_err(display_error)?;
+        Self::supported_schema_version(&connection)?;
         connection
             .execute_batch(
                 "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;",
             )
             .map_err(display_error)?;
         Ok(connection)
+    }
+
+    fn supported_schema_version(connection: &Connection) -> Result<i64, String> {
+        let version = Self::schema_version(connection)?;
+        if version > DATABASE_SCHEMA_VERSION {
+            return Err("数据库版本高于本程序，请升级软件；未执行迁移".into());
+        }
+        Ok(version)
     }
 
     fn schema_version(connection: &Connection) -> Result<i64, String> {

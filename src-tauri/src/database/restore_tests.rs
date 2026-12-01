@@ -40,6 +40,47 @@ fn digest(path: impl AsRef<Path>) -> String {
     format!("{:x}", Sha256::digest(fs::read(path).unwrap()))
 }
 
+#[test]
+fn current_open_paths_reject_future_schema_without_changing_the_file() {
+    let f = Fixture::new();
+    let future_root = f.root.join("future");
+    fs::create_dir(&future_root).unwrap();
+    let future = future_root.join("inline.db");
+    fs::copy(f.source.create_backup("manual").unwrap().path, &future).unwrap();
+    let connection = Connection::open(&future).unwrap();
+    connection
+        .execute_batch("PRAGMA journal_mode=DELETE;")
+        .unwrap();
+    connection
+        .execute(
+            "UPDATE schema_meta SET version=?1",
+            [DATABASE_SCHEMA_VERSION + 1],
+        )
+        .unwrap();
+    drop(connection);
+    let before = digest(&future);
+
+    for result in [
+        Database::open_root(future_root.clone()),
+        Database::open_reporting_at(future.clone()),
+        Database::open_at(future.clone()),
+    ] {
+        assert!(result.err().unwrap().contains("数据库版本高于本程序"));
+    }
+    let target_backups = f.target.list_backups().unwrap().len();
+    assert!(f
+        .target
+        .import_backup(future.to_string_lossy().into_owned())
+        .unwrap_err()
+        .contains("该备份来自更高版本"));
+    assert_eq!(f.target.list_backups().unwrap().len(), target_backups);
+    assert_eq!(digest(&future), before);
+    assert!(!future_root.join("inline.db-wal").exists());
+    assert!(!future_root.join("inline.db-shm").exists());
+    assert!(!future_root.join("backups").exists());
+    f.finish();
+}
+
 fn integrity(connection: &Connection, version: i64) {
     assert_eq!(Database::schema_version(connection).unwrap(), version);
     let check: String = connection
