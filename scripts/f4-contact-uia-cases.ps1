@@ -206,3 +206,94 @@ function A-After {
     Click '^取消$'
   }
 }
+
+function A-Window([string]$title){
+  $end=[datetime]::UtcNow.AddSeconds(10)
+  do {
+    $hwnd=[InlineUiWindow]::ProductWindow([uint32]$process.Id,$title)
+    if($hwnd -ne [IntPtr]::Zero){return $hwnd}
+    Start-Sleep -Milliseconds 120
+  }while([datetime]::UtcNow -lt $end)
+  throw "Installed product window did not appear: $title"
+}
+function A-Entries {
+  A-Step 'seed-native-entry-history-and-off-learning' {
+    for($i=1;$i -le 5;$i++){A-Manual "海运合同核验 $i" '张三' @('海运业务部')}
+    Click '^软件设置$';A-Toggle $true $false
+    Click '^待办队列(?:\s+\d+)?$'
+    for($i=1;$i -le 5;$i++){A-Manual "资质审批组合 $i" '李四' @('海运业务部','风控部')}
+    A-Expect "SELECT count(*) FROM f4_task_samples WHERE contact='李四'" '[[5]]'
+    Click '^软件设置$';A-Toggle $false $true
+    Click '^待办队列(?:\s+\d+)?$'
+    A-New; A-Pick '对接人' '李四'; A-WaitSuggestion '风控部'; A-Cancel
+  }
+  A-Step 'installed-child-inherits-and-suggests-on-explicit-add' {
+    R1-Open '待办队列' '海运合同核验 1'
+    Click '^把当前事项作为父任务'
+    Click '^更多设置'
+    [void](Get-Control (A-Chip '对接人' '张三') 'Button')
+    [void](Get-Control (A-Chip '部门 / 团队' '海运业务部') 'Button')
+    if(A-Has '已根据历史使用习惯自动填入'){throw 'Inherited value appeared as a new automatic addition'}
+    A-Pick '对接人' '李四';A-WaitSuggestion '风控部'
+    Click (A-Chip '对接人' '李四');A-NoSuggestion '风控部'
+    [void](Get-Control (A-Chip '部门 / 团队' '海运业务部') 'Button')
+    Fill '^(一句话说明要处理的子任务|子任务名称)' '核验子任务'
+    Screen 'installed-child'
+    Click '^(创建并取号|仅创建)$'
+    $until=[datetime]::UtcNow.AddSeconds(8)
+    $sql="SELECT count(*) FROM tasks child JOIN tasks parent ON parent.id=child.parent_task_id WHERE child.title='核验子任务' AND parent.title='海运合同核验 1'"
+    while((A-Read $sql) -ne '[[1]]' -and [datetime]::UtcNow -lt $until){Start-Sleep -Milliseconds 150}
+    A-Expect $sql '[[1]]'
+    Click '^待办队列(?:\s+\d+)?$'
+  }
+  A-Step 'installed-global-shortcut-and-live-setting-propagation' {
+    $main=$window
+    [void][InlineUiWindow]::SetForegroundWindow($main)
+    [Windows.Forms.SendKeys]::SendWait('%i')
+    $quick=A-Window '新增取号｜In Line'
+    $window=$quick
+    [void](Get-Control '^(一句话说明|事项标题)' 'Edit')
+    A-Pick '对接人' '李四';A-WaitSuggestion '风控部'
+    Screen 'installed-quick-default-bounds'
+    $window=$main
+    Click '^软件设置$';A-Toggle $true $false
+    $window=$quick
+    Start-Sleep -Milliseconds 250
+    Click (A-Chip '对接人' '李四')
+    [void](Get-Control (A-Chip '部门 / 团队' '风控部') 'Button')
+    [void](Get-Control (A-Chip '部门 / 团队' '海运业务部') 'Button')
+    A-Pick '对接人' '张三'
+    Click (A-Chip '部门 / 团队' '风控部')
+    Click (A-Chip '部门 / 团队' '海运业务部')
+    A-NoSuggestion
+    $window=$main
+    A-Toggle $false $true
+    $window=$quick
+    A-NoSuggestion
+    A-Pick '对接人' '李四';A-WaitSuggestion '风控部'
+    A-Title '全局快捷取号合成事项'
+    Click '^保存并取号$'
+    $end=[datetime]::UtcNow.AddSeconds(10)
+    while([InlineUiWindow]::IsWindowVisible($quick) -and [datetime]::UtcNow -lt $end){Start-Sleep -Milliseconds 120}
+    if([InlineUiWindow]::IsWindowVisible($quick)){throw 'Shortcut form did not close after save'}
+    $window=$main
+    A-Expect "SELECT count(*) FROM tasks WHERE title='全局快捷取号合成事项'" '[[1]]'
+  }
+  A-Step 'installed-floating-new-task-routing' {
+    $main=$window
+    $floating=[InlineUiWindow]::ProductWindow([uint32]$process.Id,'In Line 悬浮窗')
+    if($floating -eq [IntPtr]::Zero){
+      Click '^显示桌面悬浮窗$' 'CheckBox|Button'
+      $floating=A-Window 'In Line 悬浮窗'
+    }
+    $window=$floating
+    Click '^新增取号$'
+    $window=A-Window '新增取号｜In Line'
+    [void](Get-Control '^(一句话说明|事项标题)' 'Edit')
+    A-Pick '对接人' '李四'; A-WaitSuggestion '风控部'
+    Screen 'installed-floating-to-quick'
+    Click '^取消$'
+    $window=$main
+    @{route='floating to quick-add';dpi=[InlineUiWindow]::GetDpiForWindow($main)}
+  }
+}

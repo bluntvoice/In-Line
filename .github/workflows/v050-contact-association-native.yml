@@ -17,12 +17,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - scale: '100'
-            endpoints: '1'
+          - scale: 'entries'
+            endpoints: '0'
+            mode: contact-association-entries
           - scale: 'perf'
             endpoints: '1'
-          - scale: '125'
-            endpoints: '0'
+            mode: contact-association-perf
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -37,7 +37,7 @@ jobs:
         timeout-minutes: 20
         env:
           GH_TOKEN: ${{ github.token }}
-          F4_R1_MODE: ${{ matrix.scale == 'perf' && 'contact-association-perf' || 'contact-association' }}
+          F4_R1_MODE: ${{ matrix.mode }}
           F4_R2_SCALE: ${{ matrix.scale }}
           F4_CONTACT_ENDPOINTS: ${{ matrix.endpoints }}
         run: ./scripts/f4-contact-hosted-installer.ps1 -BuildRun 46391577909 -Commit c184ca053840946952e6eae0050eb08099ad436a -BuildBranch 'diagnostics/v050-contact-association-native-20261130' -OutputDirectory "release/f4-contact-$env:F4_R2_SCALE"

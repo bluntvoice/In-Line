@@ -347,6 +347,19 @@ try {
   "F4_UIA selected product title=$($productRoot.Current.Name) descendants=$(@(Children).Count)"
   try{Screen 'first-visible-window'}catch{"First native screenshot unavailable: $($_.Exception.Message)"}
 
+
+  if($env:F4_R1_MODE -eq 'contact-association-entries'){
+    . (Join-Path $PSScriptRoot 'f4-r1-uia-support.ps1')
+    . (Join-Path $PSScriptRoot 'f4-contact-uia-cases.ps1')
+    try{
+      [void](Set-HostedDisplayScale 125)
+      [void][InlineUiWindow]::ShowWindow($window,3)
+      A-Entries
+    }finally{
+      if([InlineUiWindow]::GetDpiForWindow($window) -eq 120){[void](Set-HostedDisplayScale 100)}
+    }
+    exit 0
+  }
   if($env:F4_R1_MODE -eq 'contact-association-perf'){
     $env:F4_SYNTHETIC_ID=$localClient
     $env:F4_SYNTHETIC_TOKEN=$localToken

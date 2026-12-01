@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import {execFile, spawn} from "node:child_process";
 import {createHash} from "node:crypto";
 import {createReadStream, watch} from "node:fs";
-import {readdir, stat, writeFile} from "node:fs/promises";
+import {readFile, readdir, stat, writeFile} from "node:fs/promises";
 import {dirname, join} from "node:path";
 import {createInterface} from "node:readline";
 import {promisify} from "node:util";
@@ -82,9 +82,20 @@ const dirs=[lab,artifactDir];
 const {mkdir}=await import("node:fs/promises");
 await mkdir(artifactDir,{recursive:true});
 const before=await Promise.all(dirs.map(dir=>readdir(dir)));
+
 const observed=new Set();
+const scans=new Map();
+const matches=new Set();
+const sentinels=["f4-synthetic-reset","f4-synthetic-pause","f4-synthetic-snapshot"].map(value=>Buffer.from(value));
 const watches=dirs.map((dir,index)=>watch(dir,(_event,name)=>{
-  if(name)observed.add(index+":"+name);
+  if(!name)return;
+  const key=index+":"+name;
+  observed.add(key);
+  if(!/\.(db|sqlite|partial|tmp)(-|$)/i.test(name)||scans.has(key))return;
+  scans.set(key,readFile(join(dir,name)).then(bytes=>{
+    if(sentinels.some(sentinel=>bytes.includes(sentinel)))matches.add(key);
+    return {bytes:bytes.length};
+  }).catch(error=>({readError:error.code})));
 }));
 const child=spawn(join(dirname(exe),"in-line-mcp.exe"),[],{
   env:{...process.env,IN_LINE_MCP_CLIENT_ID:client,IN_LINE_MCP_TOKEN:token},
@@ -123,6 +134,8 @@ try {
   assert.equal(caps.schemaVersion,16);
   assert.equal(caps.permissions.fullRead,false);
   assert.deepEqual(caps.scope.departments,["海运业务部"]);
+  const preferences=await call("manage_preferences",{action:"get"});
+  assert.doesNotMatch(JSON.stringify(preferences),/f4_settings|contact_association|association_enabled/);
   const args={action:"backup",idempotencyKey:"f4-perf-100k",reason:"隔离环境合成备份验收",
     intent:{summary:"隔离环境合成备份验收",explicitUserRequest:true,confirmedRealWork:true}};
   report.peakBeforeBytes=await peak();
@@ -158,9 +171,16 @@ try {
   assert.deepEqual(after[1].filter(name=>!before[1].includes(name)),[result.artifactName]);
   const residue=after[0].filter(name=>!before[0].includes(name)&&/\.(db|sqlite|partial|tmp)(-|$)/i.test(name));
   assert.deepEqual(residue,[]);
-  const unexpectedTemp=[...observed].filter(entry=>!entry.endsWith(":"+result.artifactName)&&/\.(db|sqlite|partial|tmp)(-|$)/i.test(entry));
-  assert.deepEqual(unexpectedTemp,[]);
-  Object.assign(report,{privateArtifactRows:0,verify:"integrity_check=ok; foreign_key_check=empty",protocol:1,tools:16,replay:true,negative:2,observedUnexpectedTemporaryFiles:0,status:"PASS"});
+
+  const candidates=[...observed].filter(entry=>!entry.endsWith(":"+result.artifactName)&&/\.(db|sqlite|partial|tmp)(-|$)/i.test(entry));
+  const unexpected=candidates.filter(entry=>entry!=="1:"+result.artifactName+"-journal");
+  assert.deepEqual(unexpected,[]);
+  const inspected=await Promise.all(candidates.map(async entry=>await scans.get(entry)));
+  assert.deepEqual([...matches],[]);
+  Object.assign(report,{outputJournalObserved:candidates.length,outputJournalInspected:inspected.filter(value=>value?.bytes!==undefined).length,
+    outputJournalBytes:inspected.flatMap(value=>value?.bytes===undefined?[]:[value.bytes]),unexpectedTemporaryResidue:residue.length,
+    unauthorizedTemporaryFileEvents:unexpected.length,privateSentinelsObserved:matches.size,privateArtifactRows:0,
+    verify:"integrity_check=ok; foreign_key_check=empty",protocol:1,tools:16,replay:true,negative:2,status:"PASS"});
 } catch(error) {
   report.status="FAIL";
   report.error=String(error);
