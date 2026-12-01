@@ -45,13 +45,6 @@ $info.UseShellExecute=$false
 $info.RedirectStandardError=$true
 $info.RedirectStandardOutput=$true
 foreach($k in @($info.Environment.Keys)){if($k -match 'TOKEN|SECRET|PASSWORD|CREDENTIAL|^IN_LINE_MCP_'){[void]$info.Environment.Remove($k)}}
-$env:PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD='1'
-npm install --prefix $lab --no-package-lock --no-audit --no-fund playwright@1.60.0
-if($LASTEXITCODE){throw 'Cannot prepare native WebView driver'}
-$listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
-$listener.Start(); $port=$listener.LocalEndpoint.Port; $listener.Stop()
-$info.Environment['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS']="--remote-debugging-address=127.0.0.1 --remote-debugging-port=$port"
-$info.Environment['WEBVIEW2_USER_DATA_FOLDER']=Join-Path $lab 'webview'
 $info.Environment['TEMP']=$lab
 $info.Environment['TMP']=$lab
 $pidSession=(Get-Process -Id $PID).SessionId
@@ -359,32 +352,14 @@ try {
     $env:F4_NATIVE_EVIDENCE=$Output
     $env:F4_NATIVE_DATABASE=$db
     $env:F4_NATIVE_EXE=$Exe
-    $env:F4_NATIVE_CDP="http://127.0.0.1:$port"
-    $env:F4_SYNTHETIC_ID=$localClient
-    $env:F4_SYNTHETIC_TOKEN=$localToken
-    function Invoke-Association([string]$phase){
-      $app=$process
-      $until=[DateTime]::UtcNow.AddSeconds(35)
-      $ready=$false
-      while(!$app.HasExited -and [DateTime]::UtcNow -lt $until){
-          try{if(Invoke-RestMethod "http://127.0.0.1:$port/json/list" -TimeoutSec 2){$ready=$true;break}}catch{}
-          Start-Sleep -Milliseconds 300
-      }
-      if(!$ready){throw 'Native WebView did not open its isolated automation endpoint'}
-      $listeners=@(Get-NetTCPConnection -State Listen -LocalPort $port)
-      if(!$listeners.Count -or @($listeners|Where-Object {$_.LocalAddress -notin @('127.0.0.1','::1')}).Count){throw 'Unexpected automation listener address'}
-      $env:F4_NATIVE_APP_PID=[string]$app.Id
-      $env:F4_NATIVE_PWSH=(Get-Process -Id $PID).Path
-      $env:F4_NATIVE_DPI=[string]$expected
-      node (Join-Path $PSScriptRoot 'f4-contact-native.mjs') $phase | ForEach-Object {Write-Host $_}
-      if($LASTEXITCODE){throw "Native contact phase $phase failed"}
-    }
+    . (Join-Path $PSScriptRoot 'f4-r1-uia-support.ps1')
+    . (Join-Path $PSScriptRoot 'f4-contact-uia-cases.ps1')
     try {
       if($expected -ne 96){[void](Set-HostedDisplayScale 125)}
       [void][InlineUiWindow]::SetForegroundWindow($window)
       [void][InlineUiWindow]::ShowWindow($window,3)
       Screen 'contact-first-maximized'
-      Invoke-Association 'before-restart'
+      A-Before
       if(!$process.HasExited){$process.Kill($true);[void]$process.WaitForExit(10000)}
       $stderr.GetAwaiter().GetResult() | Set-Content "$Output/contact-before-restart-stderr.txt" -Encoding utf8
       $auto=@(Get-ChildItem -LiteralPath (Join-Path (Split-Path $db) 'backups') -Filter '*-auto.db' -File)
@@ -407,7 +382,7 @@ try {
       [void][InlineUiWindow]::SetForegroundWindow($window)
       [void][InlineUiWindow]::ShowWindow($window,3)
       Screen 'contact-after-restart-maximized'
-      Invoke-Association 'after-restart'
+      A-After
     } finally {
       Remove-Item Env:F4_SYNTHETIC_ID,Env:F4_SYNTHETIC_TOKEN -ErrorAction SilentlyContinue
       if($window -ne [IntPtr]::Zero -and [InlineUiWindow]::GetDpiForWindow($window) -eq 120){
