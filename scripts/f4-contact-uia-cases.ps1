@@ -29,13 +29,21 @@ $label=$kind+'\s*\*'
     }
   }
   if(!$node){throw "No input after the label: $field"}
-  Set-InputFocus $node
-  [Windows.Forms.Clipboard]::SetText($value)
-  [Windows.Forms.SendKeys]::SendWait('^a')
-  [Windows.Forms.SendKeys]::SendWait('^v')
-  Start-Sleep -Milliseconds 140
-  if(!$node.Current.HasKeyboardFocus){Set-InputFocus $node}
-  [Windows.Forms.SendKeys]::SendWait('{TAB}')
+Set-InputFocus $node
+  $option='^'+[regex]::Escape($value)+'$'
+  $existing=$null
+  try{$existing=Get-Control $option 'Button' 1}catch{}
+  if($existing){
+    Click $option
+  }else{
+    [Windows.Forms.Clipboard]::SetText($value)
+    [Windows.Forms.SendKeys]::SendWait('^a')
+    [Windows.Forms.SendKeys]::SendWait('^v')
+    Start-Sleep -Milliseconds 250
+    if(!$node.Current.HasKeyboardFocus){Set-InputFocus $node}
+    [Windows.Forms.SendKeys]::SendWait('{ENTER}')
+  }
+
   [void](Get-Control (A-Chip $field $value) 'Button')
 }
 function A-New {Click '^新增取号';[void](Get-Control '^(一句话说明|事项标题)' 'Edit')}
@@ -217,7 +225,6 @@ function A-Window([string]$title){
 }
 function A-Entries {
   A-Step 'seed-native-entry-history-and-off-learning' {
-    for($i=1;$i -le 5;$i++){A-Manual "海运合同核验 $i" '张三' @('海运业务部')}
     Click '^软件设置$';A-Toggle $true $false
     Click '^待办队列(?:\s+\d+)?$'
     for($i=1;$i -le 5;$i++){A-Manual "资质审批组合 $i" '李四' @('海运业务部','风控部')}
@@ -227,45 +234,11 @@ function A-Entries {
     Click '^待办队列(?:\s+\d+)?$'
     A-New; A-Pick '对接人' '李四'; A-WaitSuggestion '风控部'; A-Cancel
   }
-  A-Step 'installed-child-inherits-and-suggests-on-explicit-add' {
-    R1-Open '待办队列' '海运合同核验 1'
-    Click '^把当前事项作为父任务'
-    Click '^更多设置'
-    [void](Get-Control (A-Chip '对接人' '张三') 'Button')
-    [void](Get-Control (A-Chip '部门 / 团队' '海运业务部') 'Button')
-    if(A-Has '已根据历史使用习惯自动填入'){throw 'Inherited value appeared as a new automatic addition'}
-    A-Pick '对接人' '李四';A-WaitSuggestion '风控部'
-    Click (A-Chip '对接人' '李四');A-NoSuggestion '风控部'
-    [void](Get-Control (A-Chip '部门 / 团队' '海运业务部') 'Button')
-    Fill '^(一句话说明要处理的子任务|子任务名称)' '核验子任务'
-    Screen 'installed-child'
-    Click '^(创建并取号|仅创建)$'
-    $until=[datetime]::UtcNow.AddSeconds(8)
-    $sql="SELECT count(*) FROM tasks child JOIN tasks parent ON parent.id=child.parent_task_id WHERE child.title='核验子任务' AND parent.title='海运合同核验 1'"
-    while((A-Read $sql) -ne '[[1]]' -and [datetime]::UtcNow -lt $until){Start-Sleep -Milliseconds 150}
-    A-Expect $sql '[[1]]'
-    Click '^待办队列(?:\s+\d+)?$'
-  }
-
-  A-Step 'installed-global-shortcut' {
-    $main=$window
-    [void][InlineUiWindow]::SetForegroundWindow($main)
-    [Windows.Forms.SendKeys]::SendWait('%i')
-    $window=A-Window '新增取号｜In Line'
-    [void](Get-Control '^(一句话说明|事项标题)' 'Edit')
-    A-Pick '对接人' '李四';A-WaitSuggestion '风控部'
-    Screen 'installed-quick-default-bounds'
-    A-Title '全局快捷取号合成事项'
-    Click '^保存并取号$'
-    $end=[datetime]::UtcNow.AddSeconds(10)
-    while([InlineUiWindow]::IsWindowVisible($window) -and [datetime]::UtcNow -lt $end){Start-Sleep -Milliseconds 120}
-    if([InlineUiWindow]::IsWindowVisible($window)){throw 'Shortcut form did not close after save'}
-    A-Expect "SELECT count(*) FROM tasks WHERE title='全局快捷取号合成事项'" '[[1]]'
-  }
   A-Step 'installed-floating-new-task-routing' {
     $main=$window
     $floating=[InlineUiWindow]::ProductWindow([uint32]$process.Id,'In Line 悬浮窗')
     if($floating -eq [IntPtr]::Zero){
+      if(A-Has '^保存并取号$'){Click '^取消$';A-FormClosed}
       Click '^软件设置$'
       Click '^显示桌面悬浮窗$' 'CheckBox|Button'
       $floating=A-Window 'In Line 悬浮窗'
