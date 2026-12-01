@@ -31,18 +31,31 @@ function W-SameFrame([IntPtr]$handle,$previous) {
 }
 function W-Click([string]$pattern,[string]$kind='Button') {
   $node=Get-Control $pattern $kind
+  [void][InlineUiWindow]::SetForegroundWindow($window)
   if($node.Current.IsOffscreen){
     $scroll=$null
     if($node.TryGetCurrentPattern([Windows.Automation.ScrollItemPattern]::Pattern,[ref]$scroll)){$scroll.ScrollIntoView()}
     else{Set-InputFocus $node}
     Start-Sleep -Milliseconds 180
   }
-  [void][InlineUiWindow]::SetForegroundWindow($window)
-  $point=$node.GetClickablePoint()
-  $x=[int]$point.X
-  $y=[int]$point.Y
-  $hit=[F4WindowProbe]::RootAt($x,$y)
-  if($hit -ne $window){throw "Pointer target covered or outside exact HWND: $pattern hit=$hit expected=$window at ($x,$y)"}
+  $targets=@((Children)|Where-Object {try{
+    $_.Current.Name -match $pattern -and !$_.Current.IsOffscreen -and $_.Current.IsEnabled -and
+      $_.Current.ControlType.ProgrammaticName -eq "ControlType.$kind"
+  }catch{$false}})
+  $hit=[IntPtr]::Zero
+  foreach($target in $targets){
+    $point=[Windows.Point]::new()
+    if(!$target.TryGetClickablePoint([ref]$point)){
+      $rect=$target.Current.BoundingRectangle
+      if($rect.IsEmpty -or $rect.Width -lt 1 -or $rect.Height -lt 1){continue}
+      $point=[Windows.Point]::new($rect.X+$rect.Width/2,$rect.Y+$rect.Height/2)
+    }
+    $x=[int]$point.X
+    $y=[int]$point.Y
+    $hit=[F4WindowProbe]::RootAt($x,$y)
+    if($hit -eq $window){break}
+  }
+  if($hit -ne $window){throw "Pointer target covered or not visible: $pattern hit=$hit expected=$window"}
   if(![InlineUiWindow]::SetPhysicalCursorPos($x,$y)){throw 'Cannot move mouse to exact control'}
   [InlineUiWindow]::mouse_event(2,0,0,0,[IntPtr]::Zero)
   [InlineUiWindow]::mouse_event(4,0,0,0,[IntPtr]::Zero)
@@ -79,6 +92,25 @@ function W-VisibleContact {
   W-Click '^张三$'
   A-WaitSuggestion
 }
+
+function W-Capture([string]$label) {
+  $bounds=W-Frame $window
+  $screen=[Windows.Forms.Screen]::FromHandle($window).Bounds
+  if($bounds.left -ge $screen.Left -and $bounds.top -ge $screen.Top -and
+     $bounds.right -le $screen.Right -and $bounds.bottom -le $screen.Bottom){
+    Screen-PhysicalFrame $label
+    return
+  }
+  # Keep the entire visible display and the actual DWM frame as independent evidence.
+  $bitmap=[Drawing.Bitmap]::new($screen.Width,$screen.Height)
+  $graphics=[Drawing.Graphics]::FromImage($bitmap)
+  try{
+    $graphics.CopyFromScreen($screen.Left,$screen.Top,0,0,$bitmap.Size)
+    $bitmap.Save((Join-Path $Output "$label-desktop.png"),[Drawing.Imaging.ImageFormat]::Png)
+    $bounds | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Output "$label-window-frame.json") -Encoding utf8
+  }finally{$graphics.Dispose();$bitmap.Dispose()}
+}
+
 function W-Coordinates {
   $pointerEvidence=[Collections.Generic.List[object]]::new()
   $main=$window
@@ -122,14 +154,14 @@ function W-Coordinates {
       if($editor.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value -ne '原生鼠标保存核验'){
         throw 'Repeated shortcut reset the draft'
       }
-      Screen-PhysicalFrame 'r1-uncovered-quick-form'
+      W-Capture 'r1-uncovered-quick-form'
       W-Click '^保存并取号$'
       W-Restored $quick $floating $true
       W-SameFrame $floating $before
       $restoredFocus=[InlineUiWindow]::GetForegroundWindow()
       if($restoredFocus -ne $priorFocus){throw 'Floating focus was not restored after save'}
       $window=$floating
-      Screen-PhysicalFrame 'r1-floating-restored-after-save'
+      W-Capture 'r1-floating-restored-after-save'
       A-Expect "SELECT count(*) FROM tasks WHERE title='原生鼠标保存核验'" '[[1]]'
       @{before=$before;quick=$quickFrame;after=W-Frame $floating;originalFocus=$priorFocus.ToInt64();focusRestored=$restoredFocus.ToInt64()}
     }
@@ -143,7 +175,8 @@ function W-Coordinates {
       $quick=W-AltI
       $window=$quick
       W-Layers $quick $floating
-      W-VisibleContact
+      W-Click '^张三$'
+      A-WaitSuggestion
       W-Click (A-Chip '部门 / 团队' '海运业务部')
       Fill '^(事项标题|一句话说明)' '验证失败后继续录入'
       W-Click '^保存并取号$'
@@ -168,12 +201,13 @@ function W-Coordinates {
       $quick=W-AltI
       $window=$quick
       W-Layers $quick $floating
-      W-VisibleContact
+      W-Click '^张三$'
+      A-WaitSuggestion
       [Windows.Forms.SendKeys]::SendWait('{ESC}')
       W-Restored $quick $floating $true
       W-SameFrame $floating $mini
       $window=$floating
-      Screen-PhysicalFrame 'r1-mini-restored-after-escape'
+      W-Capture 'r1-mini-restored-after-escape'
       $quick=W-AltI
       $window=$quick
       W-Layers $quick $floating

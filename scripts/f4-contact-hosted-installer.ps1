@@ -25,7 +25,7 @@ do{
     $raw=gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$BuildRun"
     if($LASTEXITCODE){throw 'Cannot read exact development build'}
     $metadata=$raw | ConvertFrom-Json
-    if($metadata.head_sha -ne $env:GITHUB_SHA -or $metadata.head_branch -ne $BuildBranch -or $metadata.path -ne '.github/workflows/v050-contact-association-native.yml' -or $metadata.event -ne 'push'){
+    if($metadata.head_sha -ne '25f0d0911172233aff591afb8767238922ebf714' -or $metadata.head_branch -ne $BuildBranch -or $metadata.path -ne '.github/workflows/v050-contact-association-native.yml' -or $metadata.event -ne 'push'){
         throw 'Development build does not match the admitted branch and commit'
     }
     $jobs=gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$BuildRun/jobs" | ConvertFrom-Json

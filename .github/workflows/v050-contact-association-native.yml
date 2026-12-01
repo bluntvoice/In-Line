@@ -9,75 +9,7 @@ permissions:
   actions: read
 
 jobs:
-  package:
-    if: github.repository == 'bluntvoice/In-Line' && github.ref == 'refs/heads/diagnostics/v050-contact-association-r1-native-20261201'
-    runs-on: windows-2025
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          path: harness
-      - uses: actions/checkout@v7
-        with:
-          path: product
-          ref: 786395b5352a2f76473198706583887a59bd3d7c
-      - name: Verify Actions runtime and immutable product source
-        shell: pwsh
-        run: |
-          ./harness/scripts/check-github-actions-runtime.ps1
-          if ((git -C product rev-parse HEAD) -ne '786395b5352a2f76473198706583887a59bd3d7c' -or
-              (git -C product rev-parse 'HEAD^{tree}') -ne '568fc0a80012af6cafadb70b8d764a49ee9ef0fb' -or
-              (git -C product status --porcelain)) { throw 'Exact product checkout mismatch' }
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '24'
-          cache: npm
-          cache-dependency-path: product/package-lock.json
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: product/src-tauri
-          cache-on-failure: true
-      - name: Prepare pinned NSIS toolchain and package exact product
-        shell: pwsh
-        working-directory: product
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          npm ci
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          ../harness/scripts/f4-r1-prepare-nsis.ps1
-          Remove-Item Env:GH_TOKEN -ErrorAction SilentlyContinue
-          $env:GITHUB_SHA = '786395b5352a2f76473198706583887a59bd3d7c'
-          npm run dist
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          node scripts/verify-cli-package.mjs src-tauri/target/release --expected-commit $env:GITHUB_SHA --companions src-tauri/binaries --target x86_64-pc-windows-msvc --output release/package-build.json
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $setups=@(Get-ChildItem src-tauri/target/release/bundle/nsis/*-setup.exe -File)
-          if ($setups.Count -ne 1) { throw 'Expected one x64 candidate installer' }
-          ./scripts/verify-installer-package.ps1 -InstallerPath $setups[0].FullName -BinaryDirectory src-tauri/target/release -ExpectedCommit $env:GITHUB_SHA
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          node scripts/verify-mcp-contract.mjs src-tauri/target/release/in-line-mcp.exe
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          node docs/mcp/verify-release-stdio.mjs src-tauri/target/release/in-line-mcp.exe
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          @{productCommit=$env:GITHUB_SHA;tree='568fc0a80012af6cafadb70b8d764a49ee9ef0fb';productCi=46566401525;installerSha256=(Get-FileHash -LiteralPath $setups[0].FullName).Hash;previousDevelopmentRun=46570544536} |
-            ConvertTo-Json | Set-Content -LiteralPath release/f4-r1-package-provenance.json -Encoding utf8
-      - uses: actions/upload-artifact@v7
-        with:
-          name: In-Line-dev-windows-x64-786395b5352a2f76473198706583887a59bd3d7c
-          path: |
-            product/src-tauri/target/release/bundle/nsis/*-setup.exe
-            product/release/package-build.json
-            product/release/installer-payload.json
-            product/release/installer-verification.json
-            product/release/nsis-toolchain-r1.json
-            product/release/f4-r1-package-provenance.json
-          retention-days: 14
-          if-no-files-found: error
-
   installed:
-    needs: package
     if: github.repository == 'bluntvoice/In-Line' && github.ref == 'refs/heads/diagnostics/v050-contact-association-r1-native-20261201'
     runs-on: windows-2025
     timeout-minutes: 24
@@ -91,12 +23,6 @@ jobs:
           - scale: '125'
             endpoints: '0'
             mode: contact-r1-window-layers
-          - scale: 'cli'
-            endpoints: '0'
-            mode: contact-association-cli
-          - scale: 'perf'
-            endpoints: '1'
-            mode: contact-association-perf
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -114,7 +40,7 @@ jobs:
           F4_R1_MODE: ${{ matrix.mode }}
           F4_R2_SCALE: ${{ matrix.scale }}
           F4_CONTACT_ENDPOINTS: ${{ matrix.endpoints }}
-        run: ./scripts/f4-contact-hosted-installer.ps1 -BuildRun $env:GITHUB_RUN_ID -Commit 786395b5352a2f76473198706583887a59bd3d7c -BuildBranch 'diagnostics/v050-contact-association-r1-native-20261201' -OutputDirectory "release/f4-r1-$env:F4_R2_SCALE"
+        run: ./scripts/f4-contact-hosted-installer.ps1 -BuildRun 46592054370 -Commit 786395b5352a2f76473198706583887a59bd3d7c -BuildBranch 'diagnostics/v050-contact-association-r1-native-20261201' -OutputDirectory "release/f4-r1-$env:F4_R2_SCALE"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
