@@ -373,7 +373,13 @@ try {
     $window=A-Window 'In Line｜排着呢'
     if($process.SessionId -ne $pidSession -or [InlineUiWindow]::GetDpiForWindow($window) -ne 96){throw 'Portable import runner window mismatch'}
     [void][InlineUiWindow]::ShowWindow($window,3)
-    A-ReimportCli $source[0].FullName $cliResult.sha256
+
+    $portable=Join-Path $lab 'portable-cli-artifact.db'
+    Copy-Item -LiteralPath $source[0].FullName -Destination $portable
+    if((Get-FileHash -LiteralPath $portable).Hash -ne $cliResult.sha256){throw 'CLI artifact copy did not match frozen source'}
+    A-ReimportCli $portable $cliResult.sha256
+    if((Get-FileHash -LiteralPath $source[0].FullName).Hash -ne $cliResult.sha256){throw 'Original CLI artifact digest changed after import'}
+
     if($cliResult.status -ne 'PASS'){throw "CLI replay failed original result contract (exit $($cliResult.replayExitCode)); read-only receipt and artifact verified"}
 
     exit 0

@@ -262,46 +262,6 @@ function A-Entries {
     if([InlineUiWindow]::IsWindowVisible($window)){throw 'Shortcut form did not close after save'}
     A-Expect "SELECT count(*) FROM tasks WHERE title='全局快捷取号合成事项'" '[[1]]'
   }
-  A-Step 'installed-live-setting-propagation' {
-    $main=$window
-    [void][InlineUiWindow]::SetForegroundWindow($main)
-    if(A-Has '^保存并取号$'){Click '^取消$';A-FormClosed}
-    Click '^软件设置$'
-    A-Toggle $true $true
-    [Windows.Forms.SendKeys]::SendWait('%i')
-    $quick=A-Window '新增取号｜In Line'
-    $window=$quick
-    [void](Get-Control '^(一句话说明|事项标题)' 'Edit')
-    A-Pick '对接人' '李四';A-WaitSuggestion '风控部'
-    Write-Host 'Existing quick form holds both automatic departments'
-    $window=$main
-    [void][InlineUiWindow]::SetForegroundWindow($main)
-    if(A-Has '^保存并取号$'){Click '^取消$';A-FormClosed}
-    A-Toggle $true $false
-    A-Expect 'SELECT enabled FROM f4_settings' '[[0]]'
-    $window=$quick
-    [void][InlineUiWindow]::SetForegroundWindow($quick)
-    Start-Sleep -Milliseconds 400
-    [void](Get-Control (A-Chip '对接人' '李四') 'Button')
-    [void](Get-Control (A-Chip '部门 / 团队' '风控部') 'Button')
-    Click (A-Chip '对接人' '李四')
-    [void](Get-Control (A-Chip '部门 / 团队' '风控部') 'Button')
-    [void](Get-Control (A-Chip '部门 / 团队' '海运业务部') 'Button')
-    Write-Host 'Disabled quick form has retained the departments after removing the contact'
-    A-Pick '对接人' '王五'
-    A-NoSuggestion '财务部'
-    $window=$main
-    [void][InlineUiWindow]::SetForegroundWindow($main)
-    A-Toggle $false $true
-    A-Expect 'SELECT enabled FROM f4_settings' '[[1]]'
-    $window=$quick
-    [void][InlineUiWindow]::SetForegroundWindow($quick)
-    A-NoSuggestion '财务部'
-    Click (A-Chip '对接人' '王五')
-    A-Pick '对接人' '王五';A-WaitSuggestion '财务部'
-    Screen 'installed-quick-setting-restored'
-    Click '^取消$'
-  }
   A-Step 'installed-floating-new-task-routing' {
     $main=$window
     $floating=[InlineUiWindow]::ProductWindow([uint32]$process.Id,'In Line 悬浮窗')
@@ -325,4 +285,56 @@ function A-Entries {
     $window=$main
     @{route='floating to quick-add';dpi=[InlineUiWindow]::GetDpiForWindow($main)}
   }
+
+  A-Step 'installed-live-setting-propagation' {
+    $main=$window
+    [void][InlineUiWindow]::SetForegroundWindow($main)
+    if(A-Has '^保存并取号$'){Click '^取消$';A-FormClosed}
+    Click '^软件设置$'
+    A-Toggle $true $true
+    [Windows.Forms.SendKeys]::SendWait('%i')
+    $quick=A-Window '新增取号｜In Line'
+    $window=$quick
+    [void](Get-Control '^(一句话说明|事项标题)' 'Edit')
+    A-Pick '对接人' '李四';A-WaitSuggestion '风控部'
+    $window=$main
+    [void][InlineUiWindow]::SetForegroundWindow($main)
+    if(A-Has '^保存并取号$'){Click '^取消$';A-FormClosed}
+    A-Toggle $true $false
+    A-Expect 'SELECT enabled FROM f4_settings' '[[0]]'
+    $window=$quick
+    [void][InlineUiWindow]::SetForegroundWindow($quick)
+    Start-Sleep -Milliseconds 400
+    Click (A-Chip '对接人' '李四')
+    [void](Get-Control (A-Chip '部门 / 团队' '风控部') 'Button')
+    [void](Get-Control (A-Chip '部门 / 团队' '海运业务部') 'Button')
+    Write-Host 'Disabled quick form retained its automatic departments after contact removal'
+    Click '^取消$'
+    $end=[datetime]::UtcNow.AddSeconds(10)
+    while([InlineUiWindow]::IsWindowVisible($quick) -and [datetime]::UtcNow -lt $end){Start-Sleep -Milliseconds 120}
+    if([InlineUiWindow]::IsWindowVisible($quick)){throw 'Quick form did not reset between setting checks'}
+    $window=$main
+    [void][InlineUiWindow]::SetForegroundWindow($main)
+    [Windows.Forms.SendKeys]::SendWait('%i')
+    $quick=A-Window '新增取号｜In Line'
+    $window=$quick
+    [void](Get-Control '^(一句话说明|事项标题)' 'Edit')
+    A-Pick '对接人' '王五';A-NoSuggestion '财务部'
+    Write-Host 'Disabled quick form accepted displayed contact without its learned department'
+    $window=$main
+    [void][InlineUiWindow]::SetForegroundWindow($main)
+    if(A-Has '^保存并取号$'){Click '^取消$';A-FormClosed}
+    A-Toggle $false $true
+    A-Expect 'SELECT enabled FROM f4_settings' '[[1]]'
+    $window=$quick
+    [void][InlineUiWindow]::SetForegroundWindow($quick)
+    A-NoSuggestion '财务部'
+    A-NoSuggestion '风控部'
+    A-Pick '对接人' '李四';A-WaitSuggestion '风控部'
+    A-NoSuggestion '财务部'
+    Screen 'installed-quick-setting-restored'
+    Click '^取消$'
+    @{offRetains=$true;offSkips=$true;onFutureOnly=$true}
+  }
+
 }
