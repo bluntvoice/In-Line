@@ -97,18 +97,29 @@ function W-VisibleContact {
 
 function W-Capture([string]$label) {
   $bounds=W-Frame $window
+  if($bounds.width -le 0 -or $bounds.height -le 0){throw 'Invalid native frame'}
   $screen=[Windows.Forms.Screen]::FromHandle($window).Bounds
-  if($bounds.left -ge $screen.Left -and $bounds.top -ge $screen.Top -and
-     $bounds.right -le $screen.Right -and $bounds.bottom -le $screen.Bottom){
-    Screen-PhysicalFrame $label
-    return
+  $inside=$bounds.left -ge $screen.Left -and $bounds.top -ge $screen.Top -and
+     $bounds.right -le $screen.Right -and $bounds.bottom -le $screen.Bottom
+  if($inside){
+    $left=$bounds.left
+    $top=$bounds.top
+    $width=$bounds.width
+    $height=$bounds.height
+    $file="$label.png"
+  }else{
+    # Keep the entire visible display and the actual DWM frame as independent evidence.
+    $left=$screen.Left
+    $top=$screen.Top
+    $width=$screen.Width
+    $height=$screen.Height
+    $file="$label-desktop.png"
   }
-  # Keep the entire visible display and the actual DWM frame as independent evidence.
-  $bitmap=[Drawing.Bitmap]::new($screen.Width,$screen.Height)
+  $bitmap=[Drawing.Bitmap]::new([int]$width,[int]$height)
   $graphics=[Drawing.Graphics]::FromImage($bitmap)
   try{
-    $graphics.CopyFromScreen($screen.Left,$screen.Top,0,0,$bitmap.Size)
-    $bitmap.Save((Join-Path $Output "$label-desktop.png"),[Drawing.Imaging.ImageFormat]::Png)
+    $graphics.CopyFromScreen($left,$top,0,0,$bitmap.Size)
+    $bitmap.Save((Join-Path $Output $file),[Drawing.Imaging.ImageFormat]::Png)
     $bounds | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Output "$label-window-frame.json") -Encoding utf8
   }finally{$graphics.Dispose();$bitmap.Dispose()}
 }
