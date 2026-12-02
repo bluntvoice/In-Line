@@ -18,6 +18,8 @@
 - “同步到本地”不包含提交、推送、打 Tag 或创建 Release。
 - “提交代码到 GitHub”仅表示检查范围、提交并推送当前分支；不得推断为创建 Tag、GitHub Release 或上传安装包。
 - 禁止未经明确授权执行强制推送、硬重置、清理未跟踪文件或覆盖用户改动。
+- 后续 v0.5.0 限定开发以 `codex/v050-f1-f2-f3` 上的产品验收提交 `786395b5352a2f76473198706583887a59bd3d7c` 和 Git tree `568fc0a80012af6cafadb70b8d764a49ee9ef0fb` 为默认起点。开始新需求时核对实际分支 HEAD、该基线及其后变更。纯文档提交可推进 HEAD，产品验收及 CI 仍按实际受验 SHA 记录。 [F4 限定开发基线](docs/prd/contact-department-association.md#阶段-4-r1-限定开发基线批准) [F1/F2/F3 历史基线](docs/prd/f1-f2-optimizations.md#阶段-4-r2-限定开发基线批准)
+- F4 限定研发验收通过，附 T34 例外。T34 保留 FAIL，T36 保留 PARTIAL。回退必须先保全当前数据库及已提交数据，再准确配对旧程序与对应的迁移前备份。禁止历史 v8 程序直接使用 v16 数据库。F4 阶段 4-R2 和原阶段 4-R3 不启动，G00/I1 不解冻。后续功能和正式安装、真实数据迁移、合并及发布各需独立授权。 [例外与独立待办](docs/prd/contact-department-association.md#t34-限定例外与独立待办)
 
 ## 3. 版本与发布分层
 

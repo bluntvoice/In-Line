@@ -1,6 +1,35 @@
 # In-Line v0.5.0 F4 对接人与部门／团队智能关联
 
-定稿日期为 2026-11-30（北京时间）。F4 在既有集成分支 `codex/v050-f1-f2-f3` 开发。起始 HEAD 为 `70010057fb69c99a52ab1e8f91373a3b739b6a82`。限定产品基线为 `42271c6f89cb00f6e5d043d2ba7ad5d3105bd2cc`，tree 为 `d9b29bf1625ae35423d4179406d91ffff8483380`，业务数据库为 v15，MCP 为 v1、16 项工具。基线通过标准 Windows CI。 [限定开发基线](f1-f2-optimizations.md#阶段-4-r2-限定开发基线批准) [基线 CI](https://github.com/bluntvoice/In-Line/actions/runs/46362972291/job/141662096432)
+定稿日期为 2026-11-30（北京时间）。F4 在既有集成分支 `codex/v050-f1-f2-f3` 开发。起始 HEAD 为 `70010057fb69c99a52ab1e8f91373a3b739b6a82`。F4 开工时的限定产品基线为 `42271c6f89cb00f6e5d043d2ba7ad5d3105bd2cc`，tree 为 `d9b29bf1625ae35423d4179406d91ffff8483380`，业务数据库为 v15，MCP 为 v1、16 项工具。该历史基线通过标准 Windows CI。 [历史限定开发基线](f1-f2-optimizations.md#阶段-4-r2-限定开发基线批准) [历史基线 CI](https://github.com/bluntvoice/In-Line/actions/runs/46362972291/job/141662096432)
+
+## 阶段 4-R1 限定开发基线批准
+
+用户于 2026-12-02（北京时间）选择 A，批准 T34 限定例外及下列产品身份，作为 In-Line v0.5.0 后续限定开发的默认起点。F4 的 16 项产品需求已实施，按「限定研发验收通过，附 T34 例外」正式收口。
+
+| 项目 | 已批准的产品身份 |
+| --- | --- |
+| 集成分支 | `codex/v050-f1-f2-f3` |
+| 产品验收提交 SHA | `786395b5352a2f76473198706583887a59bd3d7c` |
+| 产品验收 Git tree | `568fc0a80012af6cafadb70b8d764a49ee9ef0fb` |
+| 软件、数据库及 MCP | v0.5.0，schema v16，MCP v1、16 项工具 |
+| 验收安装包 SHA-256 | `87EABD74F0FCFA3D8B636F3D0C73D7B240C57927043D35CC299F6F614AC95961` |
+
+T01–T36 为 **34 PASS／1 FAIL（T34）／1 PARTIAL（T36）**。T31、T35 定向修复通过。同包 Windows 100%／125% 原生窗口层级、CLI/MCP 实装产物重放及隐私隔离通过。产品 SHA 对应的标准 Windows CI 包括 182 项前端测试、TypeScript/Vite 构建、Rust 格式检查及 296 项 Rust 顶层测试。纯文档提交可推进分支 HEAD，已有产品验收、安装包和 CI 归属表中产品 SHA。原 `42271c6` 保留为历史基线。 [标准 Windows CI](https://github.com/bluntvoice/In-Line/actions/runs/46566401525/job/142366341306) [双 DPI 原生作业](https://github.com/bluntvoice/In-Line/actions/runs/46835661578) [实装 CLI/MCP](https://github.com/bluntvoice/In-Line/actions/runs/46592054370)
+
+### T34 限定例外与独立待办
+
+历史 v8 二进制缺少数据库版本上界拒绝，原拒开断言、FAIL 和历史证据继续保留。用户认可已验证的隔离正向升级及配对回退。任何降级或回退应先保全当前数据库及已提交数据，再准确配对旧程序与对应的迁移前备份。禁止历史 v8 程序直接使用 v16 数据库。T36 保留 PARTIAL。例外只解除 T34 对限定开发基线准入的阻碍。正式发布前单独评估历史版本误配、用户回退说明、可控降级保护及配对回退要求。 [原 v8 拒开失败](https://github.com/bluntvoice/In-Line/actions/runs/46391577909/job/141759754315)
+
+| 独立门禁或待办 | 状态与边界 |
+| --- | --- |
+| I-03／I-06／I-07 | 依次为 BLOCKED／FAIL／BLOCKED。R2-B 历史 `ps-hang` 保留 FAIL 和原始 12/13。 [原决定](../MCP_PHASE2C_R2_B_CLOSEOUT.md) |
+| G00／I1 | G00 保持 open。I1 初验未通过，隔离执行 BLOCKED。 [发布门禁](../MCP_PHASE3D_RELEASE_GATES.md) |
+| 窗口适配 | 150%／200% 原生证据缺口和 125% 主窗口默认尺寸问题继续保留。100% 托管显示环境下快捷窗底缘超出可见区域，已纳入尺寸适配待办。 |
+| 100% 静默安装 | 一次提前退出，具体原因未确定。同安装包重试通过。 [失败作业](https://github.com/bluntvoice/In-Line/actions/runs/46835661578/job/143303343454) [重试作业](https://github.com/bluntvoice/In-Line/actions/runs/46835661578/job/143304507405) |
+| 统计与性能 | 跨 DST 固定偏移趋势分桶、大数据库前台全量刷新及内存占用留待另行处理。 |
+| 历史产物重放 | 缺少可信摘要时无法自动确认成功，继续采用保守结果并允许只读回执查询。 |
+
+不启动 F4 阶段 4-R2 或原阶段 4-R3，不重复阶段 0–4-R1 验收。独立待办需要后续授权才进入研发。正式安装、真实数据迁移、合并 `main`、Tag、Release 和发布均须另行取得授权。
 
 ## 产品规则
 
