@@ -18,6 +18,10 @@ using System.Runtime.InteropServices;
 public static class F5WizardNative {
     [DllImport("user32.dll", SetLastError=true)]
     public static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll", SetLastError=true)]
+    public static extern int GetDlgCtrlID(IntPtr control);
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetAncestor(IntPtr window, uint kind);
 }
 '@
 
@@ -204,15 +208,30 @@ function Run-Wizard([string]$Exe, [string]$Label, [string]$Mode, [string]$Consen
                     $key = "$($state.NativeWindowHandle)/$name"
                     if ($key -eq $lastButton -and ([DateTime]::UtcNow-$lastPress).TotalSeconds -lt 2) { continue }
                     if ($name -match 'Finish|完成') {
-                        $run = $window.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition) |
-                            Where-Object { $_.Current.ControlType -eq [Windows.Automation.ControlType]::CheckBox -and $_.Current.Name -match 'Run In Line|运行 In Line' } |
-                            Select-Object -First 1
-                        $toggle = $null
-                        if ($run -and $run.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern, [ref]$toggle) -and
-                            $toggle.Current.ToggleState -eq [Windows.Automation.ToggleState]::On) { $toggle.Toggle() }
+                        $action.successPage = [bool](@($view.controls | Where-Object { $_.name -match '成功安装|successfully installed' }).Count)
+                        $action.targetExitSnapshot = @($targets | ForEach-Object {
+                            @{pid=$_.Id; exited=$_.HasExited; code=if($_.HasExited){$_.ExitCode}else{$null}}
+                        })
+                        foreach ($checkbox in $window.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)) {
+                            if ($checkbox.Current.ControlType -ne [Windows.Automation.ControlType]::CheckBox -or
+                                !$checkbox.Current.IsEnabled -or $checkbox.Current.IsOffscreen) { continue }
+                            $toggle = $null
+                            if ($checkbox.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern, [ref]$toggle) -and
+                                $toggle.Current.ToggleState -eq [Windows.Automation.ToggleState]::On) { $toggle.Toggle() }
+                        }
+                        $handle = [IntPtr]$button.Current.NativeWindowHandle
+                        $parent = [F5WizardNative]::GetAncestor($handle, 2)
+                        $id = [F5WizardNative]::GetDlgCtrlID($handle)
+                        if ($parent -ne [IntPtr]$state.NativeWindowHandle -or $id -ne 1 -or !$action.successPage) {
+                            throw 'Finish button is not linked to the verified success page.'
+                        }
+                        if (![F5WizardNative]::PostMessage($parent, 0x0111, [IntPtr]$id, $handle)) {
+                            throw 'Cannot invoke the verified wizard completion command.'
+                        }
+                    } else {
+                        Press-WizardButton $button
                     }
                     if ($view) { $action.windows += $view }
-                    Press-WizardButton $button
                     $action.buttons += $name
                     $lastButton = $key
                     $lastPress = [DateTime]::UtcNow
