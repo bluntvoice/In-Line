@@ -274,22 +274,23 @@ namespace InLine.Installer {
    string marker=Path.Combine(root,Preparation); CheckPath(marker);
    var bytes=new byte[32]; using(var rng=RandomNumberGenerator.Create()) rng.GetBytes(bytes);
    var value=Encoding.ASCII.GetBytes(BitConverter.ToString(bytes).Replace("-",""));
-   using(var handle=CreateFile(marker,0x40010000u,1,IntPtr.Zero,1,0x80,IntPtr.Zero)) {
+   // A new proof can be read while held and is removed by the OS on close, even
+   // if the guard exits unexpectedly. Existing unexpected proofs are untouched.
+   const uint FileFlagDeleteOnClose=0x04000000;
+   using(var handle=CreateFile(marker,0x40010000u,1,IntPtr.Zero,1,0x80|FileFlagDeleteOnClose,IntPtr.Zero)) {
     if(handle.IsInvalid) throw new PreparationFailure("confirmation_unavailable","Cannot create a fresh maintenance preparation file.");
     using(var proof=new FileStream(handle,FileAccess.Write)) {
-     try {
-      proof.Write(value,0,value.Length); proof.Flush(true);
-      var start=new ProcessStartInfo(launcher,"--install-maintenance-confirm "+operation+" "+String.Join(" ",participants));
-      start.UseShellExecute=false; start.WorkingDirectory=root;
-      using(var confirmation=Process.Start(start)) {
-       if(confirmation==null) throw new PreparationFailure("confirmation_unavailable","Confirmation component did not start.");
-       confirmation.WaitForExit();
-       if(confirmation.ExitCode==2) throw new PreparationFailure("cancelled","User cancelled maintenance preparation.");
-       if(confirmation.ExitCode!=0) throw new PreparationFailure("confirmation_unavailable","A trusted target did not accept the shutdown request.");
-      }
-      // Leave the same proof available until all admitted work and processes exit.
-      WaitForTargets(targets);
-     } finally { DeleteOnClose(proof,true); }
+     proof.Write(value,0,value.Length); proof.Flush(true);
+     var start=new ProcessStartInfo(launcher,"--install-maintenance-confirm "+operation+" "+String.Join(" ",participants));
+     start.UseShellExecute=false; start.WorkingDirectory=root;
+     using(var confirmation=Process.Start(start)) {
+      if(confirmation==null) throw new PreparationFailure("confirmation_unavailable","Confirmation component did not start.");
+      confirmation.WaitForExit();
+      if(confirmation.ExitCode==2) throw new PreparationFailure("cancelled","User cancelled maintenance preparation.");
+      if(confirmation.ExitCode!=0) throw new PreparationFailure("confirmation_unavailable","Maintenance launcher did not complete cooperative confirmation (exit code "+confirmation.ExitCode+").");
+     }
+     // Leave the same proof available until all admitted work and processes exit.
+     WaitForTargets(targets);
     }
    }
   }
@@ -321,7 +322,9 @@ namespace InLine.Installer {
     directoryHandle=CreateFile(root,0x80,3,IntPtr.Zero,3,0x02000000,IntPtr.Zero);
     Require(!directoryHandle.IsInvalid,"Cannot pin installation directory identity.");
     string lockPath=Path.Combine(root,".in-line-install.lock"); serial=Open(lockPath,!File.Exists(lockPath));
-    Require(serial.Length==0,"Unrecognized installer lock; retained for inspection."); DeleteOnClose(serial,true);
+    Require(serial.Length==0,"Unrecognized installer lock; retained for inspection.");
+    bool cooperative=options!=null&&options.MaintenanceProtocol&&(operation=="install"||operation=="uninstall");
+    if(!cooperative) DeleteOnClose(serial,true);
     if(operation=="finalize") {
      Require(Directory.Exists(folder),"Missing transaction journal; cannot confirm completion.");
      if(Directory.Exists(folder)) {
@@ -335,16 +338,22 @@ namespace InLine.Installer {
     bool restore=operation=="rollback";
     if(restore) journal=Load(folder);
     else {
-     Require(!Directory.Exists(folder),"An incomplete installer transaction exists. Stop and inspect recovery backups; do not launch or overwrite a mixed installation.");
-     journal=new Journal();
-     foreach(string name in Names) {
-      string source=payload==null?null:Path.Combine(payload,name);
-      if(operation=="install") { CheckPath(source); Require(File.Exists(source),"Incomplete installation payload: "+name); }
-      journal.Files.Add(new Entry { Name=name, Existed=File.Exists(Path.Combine(root,name)), After=operation=="install"?HashFile(source):null });
-     }
-     if(options!=null&&options.MaintenanceProtocol) {
-      if(operation=="install") options.LauncherSha256=journal.Files[0].After;
-      if(HasExclusiveSharingConflict(root,journal)) PrepareCooperativeExit(root,operation,options);
+     try {
+      Require(!Directory.Exists(folder),"An incomplete installer transaction exists. Stop and inspect recovery backups; do not launch or overwrite a mixed installation.");
+      journal=new Journal();
+      foreach(string name in Names) {
+       string source=payload==null?null:Path.Combine(payload,name);
+       if(operation=="install") { CheckPath(source); Require(File.Exists(source),"Incomplete installation payload: "+name); }
+       journal.Files.Add(new Entry { Name=name, Existed=File.Exists(Path.Combine(root,name)), After=operation=="install"?HashFile(source):null });
+      }
+      if(cooperative) {
+       if(operation=="install") options.LauncherSha256=journal.Files[0].After;
+       if(HasExclusiveSharingConflict(root,journal)) PrepareCooperativeExit(root,operation,options);
+      }
+     } finally {
+      // A delete-pending lock returns access denied instead of a sharing violation.
+      // The trusted launcher recognizes the live exclusive lock during preparation.
+      if(cooperative) DeleteOnClose(serial,true);
      }
     }
     // Acquire every target before changing any existing byte. A holder appearing
