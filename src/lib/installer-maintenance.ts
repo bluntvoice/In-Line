@@ -1,7 +1,7 @@
 import * as events from "@tauri-apps/api/event";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 
-export function checkInstallerMaintenance(): () => void {
+export function checkInstallerMaintenance(label: "main" | "floating"): () => void {
   const subscriptions: UnlistenFn[] = [];
   let active = true;
   let pending: { nonce: string; previouslyInert: boolean } | undefined;
@@ -24,12 +24,14 @@ export function checkInstallerMaintenance(): () => void {
     subscribe(await events.listen<string>("installer-maintenance-check", event => {
       const nonce = event.payload;
       if (!active || !/^[a-f0-9]{64}$/.test(nonce)) return;
-      const canStop = !pending && !document.querySelector('[role="dialog"], dialog[open], .modal-layer');
+      const note = document.querySelector<HTMLInputElement>(".log-compose input");
+      const canStop = !pending && !note?.value.trim() &&
+        !document.querySelector('[role="dialog"], dialog[open], .modal-layer, .log-edit');
       if (canStop) {
         pending = { nonce, previouslyInert: document.body.inert };
         document.body.inert = true;
       }
-      void events.emit(`installer-maintenance-ready-${nonce}`, canStop).catch(() => release(nonce));
+      void events.emit(`installer-maintenance-ready-${nonce}-${label}`, canStop).catch(() => release(nonce));
     }));
   })().catch(() => release());
 

@@ -2,6 +2,7 @@ import { useEffect,useMemo,useState } from "react";
 import { ArrowDown,ArrowUp,ClockAlert,Copy,ExternalLink,Grip,Maximize2,Minimize2,Plus,X } from "lucide-react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api } from "./api";
+import { checkInstallerMaintenance } from "./lib/installer-maintenance";
 import type { LegalTask } from "./types";
 import { displayTicket,isOverdue,visibleQueueTasks } from "./lib/task-utils";
 import { isMiniFloatingHeight } from "./lib/floating-window";
@@ -13,6 +14,7 @@ import SubtaskProgressControl from "./components/SubtaskProgressControl";
 import { groupSubtasks } from "./lib/subtask-progress";
 
 export default function FloatingWindow(){
+  useEffect(() => checkInstallerMaintenance("floating"), []);
   const [tasks,setTasks]=useState<LegalTask[]>([]);const [structureTasks,setStructureTasks]=useState<LegalTask[]>([]);const [mini,setMini]=useState(()=>isMiniFloatingHeight(window.innerHeight));const [message,setMessage]=useState("");const [menu,setMenu]=useState<{task:LegalTask;x:number;y:number}|null>(null);
   const [loading,setLoading]=useState(true);const [loadError,setLoadError]=useState("");
   const [ticketColorTask,setTicketColorTask]=useState<LegalTask|null>(null);

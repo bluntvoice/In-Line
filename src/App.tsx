@@ -43,7 +43,7 @@ const newFilters=():TaskFilters=>({...EMPTY_TASK_FILTERS,deadlinePeriods:[]});
 const COLUMN_LAYOUT_KEY="in-line-task-column-layouts";
 
 export default function App(){
-  useEffect(checkInstallerMaintenance, []);
+  useEffect(() => checkInstallerMaintenance("main"), []);
   const [data,setData]=useState<BootstrapData|null>(null);
   const [view,setView]=useState<PageView>("queue");
   const [query,setQuery]=useState("");

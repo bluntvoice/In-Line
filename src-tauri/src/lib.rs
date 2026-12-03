@@ -187,23 +187,32 @@ fn with_maintenance_gate(
 
 #[cfg(windows)]
 async fn check_gui_maintenance(app: &tauri::AppHandle, nonce: &str) -> bool {
-    use tauri::Listener;
-
     if app
         .get_webview_window("quick-add")
         .is_some_and(|window| !matches!(window.is_visible(), Ok(false)))
     {
         return false;
     }
+    let (main, floating) = tokio::join!(
+        check_maintenance_renderer(app, "main", nonce),
+        check_maintenance_renderer(app, "floating", nonce)
+    );
+    main && floating
+}
+
+#[cfg(windows)]
+async fn check_maintenance_renderer(app: &tauri::AppHandle, label: &str, nonce: &str) -> bool {
+    use tauri::Listener;
+
     let (send, receive) = tokio::sync::oneshot::channel();
     let listener = app.once(
-        format!("installer-maintenance-ready-{nonce}"),
+        format!("installer-maintenance-ready-{nonce}-{label}"),
         move |event| {
             let _ = send.send(event.payload() == "true");
         },
     );
     let accepted = app
-        .emit_to("main", "installer-maintenance-check", nonce)
+        .emit_to(label, "installer-maintenance-check", nonce)
         .is_ok()
         && matches!(
             tokio::time::timeout(std::time::Duration::from_secs(2), receive).await,
@@ -224,7 +233,7 @@ async fn exit_for_installer(app: tauri::AppHandle) {
             app.exit(0);
             return;
         }
-        let _ = app.emit_to("main", "installer-maintenance-release", &nonce);
+        let _ = app.emit("installer-maintenance-release", &nonce);
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
 }
