@@ -440,16 +440,22 @@ try {
         $targets += @(1..3 | ForEach-Object { Probe-Mcp $sidecar $_ })
     }
     if ($legacy -and (Test-Path -LiteralPath $sidecar)) {
-        # Original binaries remain untouched. Use the client's ordinary stdin EOF.
-        $witness = Start-LabProgram $sidecar @() 'mcp' $lab
-        $clients.Add($witness)
-        $closed = $witness.WaitForExit(1500)
-        if ($closed) { $result.legacyStartupDiagnostic = $witness.StandardError.ReadToEnd() }
-        Assert-Lab (!$closed) 'legacy sidecar holds its original image'
+        # Original binaries remain untouched. Use each client's ordinary stdin EOF.
+        $count = if ($Scenario -eq 'v16') { 3 } else { 1 }
+        $witnesses = @(foreach ($number in 1..$count) {
+            $witness = Start-LabProgram $sidecar @() 'mcp' $lab
+            $clients.Add($witness)
+            if ($witness.WaitForExit(500)) {
+                $result.legacyStartupDiagnostic = $witness.StandardError.ReadToEnd()
+                throw "Legacy MCP $number did not hold its original image"
+            }
+            $witness
+        })
         $refusal = Run-Wizard $candidate 'legacy interactive upgrade with holder' install
-        Assert-Lab (!$witness.HasExited -and (Copy-ProgramState) -ceq $oldPrograms -and
-            'legacy_holder' -in $refusal.receipts.reason) 'legacy offer stops and preserves old program set'
-        Close-Mcp $witness
+        $known = @($refusal.receipts | ForEach-Object { $_.holders } | Where-Object confirmed | ForEach-Object pid)
+        Assert-Lab (@($witnesses | Where-Object HasExited).Count -eq 0 -and (Copy-ProgramState) -ceq $oldPrograms -and
+            'legacy_holder' -in $refusal.receipts.reason -and @($witnesses | Where-Object { $_.Id -notin $known }).Count -eq 0) 'legacy offer stops and preserves all confirmed old holders'
+        foreach ($witness in $witnesses) { Close-Mcp $witness }
     }
     if ($Scenario -eq 'multiple') {
         $other = Join-Path $lab 'other-install'
