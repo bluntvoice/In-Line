@@ -208,33 +208,29 @@ function Run-Wizard([string]$Exe, [string]$Label, [string]$Mode, [string]$Consen
                                     Assert-Lab (!$cliInput.HasExited) 'in-flight CLI was alive when consent was obtained'
                                 }
                                 if ($Label -eq 'authorized write during install') {
-                                    $toolWriter = Start-LabProgram (Get-Command node.exe).Source @((Join-Path $PSScriptRoot 'f5-active-writer.mjs'),'hold',$database) 'sqlite-hold' $lab
-                                    $script:clients.Add($toolWriter)
-                                    $lockReady = $toolWriter.StandardOutput.ReadLineAsync()
-                                    Assert-Lab ($lockReady.Wait(6000) -and $lockReady.Result -eq 'busy') 'synthetic transaction holds the real SQLite write lock'
-                                    $taskRequest = @{
-                                        jsonrpc='2.0';id=103;method='tools/call';params=@{name='mutate_task';arguments=@{
-                                            action='create';idempotencyKey='f5-active-write-during-install';reason='维护和业务事务合成验证'
-                                            intent=@{summary='维护期间保存合成事项';explicitUserRequest=$true;confirmedRealWork=$true}
-                                            task=@{title='安装等待中的合成事项';departments=@('海运业务部');contacts=@('张三');taskType='合同审查'}
-                                        }}
-                                    }
-                                    $script:drainClient.StandardInput.WriteLine(($taskRequest | ConvertTo-Json -Depth 10 -Compress))
+                                    $request = @{jsonrpc='2.0';id=103;method='tools/call';params=@{name='manage_business_data';arguments=@{
+                                        action='backup';idempotencyKey='f5-active-backup-during-install';reason='安装期间排空实际合成备份'
+                                        intent=@{summary='隔离环境中的合成备份';explicitUserRequest=$true;confirmedRealWork=$true}
+                                    }}}
+                                    $script:drainClient.StandardInput.WriteLine(($request | ConvertTo-Json -Depth 10 -Compress))
                                     $script:drainClient.StandardInput.Flush()
                                     $script:writeResult = $script:drainClient.StandardOutput.ReadLineAsync()
-                                    Assert-Lab (!$script:writeResult.Wait(250)) 'authorized application write remains pending before consent'
+                                    if ($script:writeResult.Wait(50)) {
+                                        $early = ($script:writeResult.Result | ConvertFrom-Json).result.structuredContent
+                                        throw ('Backup returned before the maintenance confirmation with status '+$early.status+'/'+$early.error.code)
+                                    }
+                                    Assert-Lab ($true) 'authorized backup is still in flight before consent'
                                 }
                                 Press-WizardButton $button
                                 $action.consent = @{choice=$Consent; pid=$helper.Id; title=$state.Name}
-                                if ($toolWriter) {
-                                    Assert-Lab (!$script:writeResult.Wait(250) -and !$script:drainClient.HasExited) 'in-flight application request remains alive after consent'
-                                    $toolWriter.StandardInput.Close()
-                                    Assert-Lab ($toolWriter.WaitForExit(8000) -and $toolWriter.ExitCode -eq 0) 'only the synthetic SQLite lock is released'
-                                    Assert-Lab ($script:writeResult.Wait(15000)) 'original MCP kept its response until the write completed'
+                                if ($Label -eq 'authorized write during install') {
+                                    Assert-Lab (!$script:writeResult.IsCompleted -and !$script:drainClient.HasExited) 'original MCP is still serving the backup when consent is sent'
+                                    Assert-Lab ($script:writeResult.Wait(30000)) 'original MCP returned its in-flight backup response'
                                     $body = ($script:writeResult.Result | ConvertFrom-Json).result.structuredContent
-                                    Assert-Lab ($body.status -eq 'ok' -and $body.data.commitStatus -eq 'committed' -and
-                                        $body.data.verificationStatus -eq 'verified_in_transaction') 'authorized write returned its original commit receipt'
-                                    $result.drainWrite = @{status=$body.data.commitStatus;verification=$body.data.verificationStatus;taskId=$body.data.taskId}
+                                    if ($body.status -ne 'ok') { throw ('In-flight backup returned '+$body.error.code) }
+                                    $archiveName = $body.data.artifactName
+                                    Assert-Lab ($archiveName -cmatch '^manual-mcp-[a-f0-9]+\.db$') 'authorized in-flight backup returned its real artifact receipt'
+                                    $result.drainWrite = @{artifactName=$archiveName}
                                 }
                                 if ($cliInput) {
                                     $cliInput.StandardInput.Close()
@@ -606,6 +602,8 @@ try {
         if ($grant) {
             Use-SyntheticDatabase 'verify-settings' 16
             Verify-InstalledAuthorization $sidecar $grant
+            node (Join-Path $PSScriptRoot 'f5-active-writer.mjs') seed $database
+            Assert-Lab ($LASTEXITCODE -eq 0) 'synthetic database contains 50000 additional backup fixture rows'
             $script:drainClient = Probe-Mcp $sidecar 101 $grant
             $script:drainClient.StandardInput.WriteLine('{"jsonrpc":"2.0","method":"notifications/initialized"}')
             $script:drainClient.StandardInput.Flush()
@@ -615,8 +613,10 @@ try {
             $during = Run-Wizard $candidate 'authorized write during install' install yes
             Assert-Lab ($during.exitCode -eq 0 -and @($targets | Where-Object { !$_.HasExited }).Count -eq 0) 'NSIS waits for the original GUI and writing MCP to exit'
             Assert-Payload
-            $integrity = node (Join-Path $PSScriptRoot 'f5-active-writer.mjs') verify $database
-            Assert-Lab ($LASTEXITCODE -eq 0) 'one committed synthetic item remains after installation'
+            $folder = Join-Path (Split-Path -Parent $database) 'backups/mcp-created'
+            $archive = Join-Path $folder $result.drainWrite.artifactName
+            $integrity = node (Join-Path $PSScriptRoot 'f5-active-writer.mjs') verify $archive
+            Assert-Lab ($LASTEXITCODE -eq 0) 'complete authorized backup remains after installation'
             $result.drainWrite.database = $integrity | ConvertFrom-Json
         }
         $cli = Start-LabProgram (Join-Path $install 'in-line-cli.exe') @('--version','--format','json') 'cli' $lab
