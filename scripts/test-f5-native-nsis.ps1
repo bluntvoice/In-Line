@@ -63,6 +63,8 @@ function Start-LabProgram([string]$Path, [string[]]$Arguments, [string]$Tag, [st
         $info.CreateNoWindow = $true
         $info.RedirectStandardInput = $true
         $info.StandardInputEncoding = [Text.UTF8Encoding]::new($false)
+        $info.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
+        $info.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)
         $info.RedirectStandardOutput = $true
         $info.RedirectStandardError = $true
     }
@@ -340,9 +342,10 @@ function Verify-InstalledAuthorization([string]$Sidecar, [hashtable]$Grant) {
         $connected.StandardInput.WriteLine('{"jsonrpc":"2.0","method":"notifications/initialized"}')
         $connected.StandardInput.Flush()
         $capabilities = Invoke-McpTool $connected 93 'get_capabilities' @{}
-        Assert-Lab ($capabilities.clientId -eq $Grant.clientId -and $capabilities.permissions.write -and
-            !$capabilities.permissions.fullRead -and $capabilities.scope.departments -contains '海运业务部' -and
-            $capabilities.schemaVersion -eq 16 -and $capabilities.mcpVersion -eq 1) 'original synthetic authorization reconnects with its original scope'
+        Assert-Lab ($capabilities.clientId -eq $Grant.clientId) 'same synthetic authorization identity reconnected'
+        Assert-Lab ($capabilities.permissions.write -and !$capabilities.permissions.fullRead) 'original restricted write permission is unchanged'
+        Assert-Lab ($capabilities.scope.departments -contains '海运业务部') 'original Chinese department scope is unchanged'
+        Assert-Lab ($capabilities.schemaVersion -eq 16 -and $capabilities.mcpVersion -eq 1) 'authenticated session retains schema 16 and MCP v1'
         $request = @{action='backup';idempotencyKey='f5-native-backup-privacy';reason='合成回归备份'
             intent=@{summary='合成回归备份';explicitUserRequest=$true;confirmedRealWork=$true}}
         $backup = Invoke-McpTool $connected 94 'manage_business_data' $request
@@ -390,6 +393,8 @@ function Verify-ForeignAccount([string]$Candidate, [string]$Sidecar, [string]$Or
         $info.RedirectStandardOutput = $true
         $info.RedirectStandardError = $true
         $info.StandardInputEncoding = [Text.UTF8Encoding]::new($false)
+        $info.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
+        $info.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)
         $info.Domain = $env:COMPUTERNAME
         $info.UserName = $name
         $info.Password = $password
