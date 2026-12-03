@@ -8,7 +8,7 @@ param(
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
     $env:RUNNER_OS -ne 'Windows' -or $env:GITHUB_REPOSITORY -ne 'bluntvoice/In-Line' -or
-    $env:GITHUB_REF -ne 'refs/heads/codex/v050-f1-f2-f3') {
+    $env:GITHUB_REF -ne 'refs/heads/diagnostics/v050-f5-active-transaction-20261203') {
     throw 'F5 native acceptance requires the approved hosted Windows workflow.'
 }
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
@@ -59,7 +59,7 @@ function Start-LabProgram([string]$Path, [string[]]$Arguments, [string]$Tag, [st
         $info.Environment['IN_LINE_MCP_TOKEN'] = $Grant.token
     }
     foreach ($argument in $Arguments) { $info.ArgumentList.Add($argument) }
-    if ($Tag -in @('mcp','cli-input')) {
+    if ($Tag -in @('mcp','cli-input','sqlite-hold')) {
         $info.CreateNoWindow = $true
         $info.RedirectStandardInput = $true
         $info.StandardInputEncoding = [Text.UTF8Encoding]::new($false)
@@ -207,8 +207,35 @@ function Run-Wizard([string]$Exe, [string]$Label, [string]$Mode, [string]$Consen
                                 if ($cliInput) {
                                     Assert-Lab (!$cliInput.HasExited) 'in-flight CLI was alive when consent was obtained'
                                 }
+                                if ($Label -eq 'authorized write during install') {
+                                    $toolWriter = Start-LabProgram (Get-Command node.exe).Source @((Join-Path $PSScriptRoot 'f5-active-writer.mjs'),'hold',$database) 'sqlite-hold' $lab
+                                    $script:clients.Add($toolWriter)
+                                    $lockReady = $toolWriter.StandardOutput.ReadLineAsync()
+                                    Assert-Lab ($lockReady.Wait(6000) -and $lockReady.Result -eq 'busy') 'synthetic transaction holds the real SQLite write lock'
+                                    $taskRequest = @{
+                                        jsonrpc='2.0';id=103;method='tools/call';params=@{name='mutate_task';arguments=@{
+                                            action='create';idempotencyKey='f5-active-write-during-install';reason='维护和业务事务合成验证'
+                                            intent=@{summary='维护期间保存合成事项';explicitUserRequest=$true;confirmedRealWork=$true}
+                                            task=@{title='安装等待中的合成事项';departments=@('海运业务部');contacts=@('张三');taskType='合同审查'}
+                                        }}
+                                    }
+                                    $script:drainClient.StandardInput.WriteLine(($taskRequest | ConvertTo-Json -Depth 10 -Compress))
+                                    $script:drainClient.StandardInput.Flush()
+                                    $script:writeResult = $script:drainClient.StandardOutput.ReadLineAsync()
+                                    Assert-Lab (!$script:writeResult.Wait(250)) 'authorized application write remains pending before consent'
+                                }
                                 Press-WizardButton $button
                                 $action.consent = @{choice=$Consent; pid=$helper.Id; title=$state.Name}
+                                if ($toolWriter) {
+                                    Assert-Lab (!$script:writeResult.Wait(250) -and !$script:drainClient.HasExited) 'in-flight application request remains alive after consent'
+                                    $toolWriter.StandardInput.Close()
+                                    Assert-Lab ($toolWriter.WaitForExit(8000) -and $toolWriter.ExitCode -eq 0) 'only the synthetic SQLite lock is released'
+                                    Assert-Lab ($script:writeResult.Wait(15000)) 'original MCP kept its response until the write completed'
+                                    $body = ($script:writeResult.Result | ConvertFrom-Json).result.structuredContent
+                                    Assert-Lab ($body.status -eq 'ok' -and $body.data.commitStatus -eq 'committed' -and
+                                        $body.data.verificationStatus -eq 'verified_in_transaction') 'authorized write returned its original commit receipt'
+                                    $result.drainWrite = @{status=$body.data.commitStatus;verification=$body.data.verificationStatus;taskId=$body.data.taskId}
+                                }
                                 if ($cliInput) {
                                     $cliInput.StandardInput.Close()
                                     Assert-Lab ($cliInput.WaitForExit(10000)) 'CLI exited naturally after its input closed'
@@ -579,6 +606,18 @@ try {
         if ($grant) {
             Use-SyntheticDatabase 'verify-settings' 16
             Verify-InstalledAuthorization $sidecar $grant
+            $script:drainClient = Probe-Mcp $sidecar 101 $grant
+            $script:drainClient.StandardInput.WriteLine('{"jsonrpc":"2.0","method":"notifications/initialized"}')
+            $script:drainClient.StandardInput.Flush()
+            $caps = Invoke-McpTool $script:drainClient 102 'get_capabilities' @{}
+            Assert-Lab ($caps.permissions.write -and $caps.clientId -eq $grant.clientId) 'write scenario uses the original synthetic grant'
+            $targets = @($fresh,$script:drainClient)
+            $during = Run-Wizard $candidate 'authorized write during install' install yes
+            Assert-Lab ($during.exitCode -eq 0 -and @($targets | Where-Object { !$_.HasExited }).Count -eq 0) 'NSIS waits for the original GUI and writing MCP to exit'
+            Assert-Payload
+            $integrity = node (Join-Path $PSScriptRoot 'f5-active-writer.mjs') verify $database
+            Assert-Lab ($LASTEXITCODE -eq 0) 'one committed synthetic item remains after installation'
+            $result.drainWrite.database = $integrity | ConvertFrom-Json
         }
         $cli = Start-LabProgram (Join-Path $install 'in-line-cli.exe') @('--version','--format','json') 'cli' $lab
         Assert-Lab ($cli.WaitForExit(15000) -and $cli.ExitCode -eq 0) 'installed CLI starts after maintenance'

@@ -31,7 +31,7 @@ concurrency:
 
 jobs:
   metadata-components:
-    if: github.event_name == 'workflow_dispatch' && (inputs.f5_package_run == '' || (github.repository == 'bluntvoice/In-Line' && github.ref == 'refs/heads/codex/v050-f1-f2-f3'))
+    if: github.event_name == 'workflow_dispatch' && (inputs.f5_package_run == '' || (github.repository == 'bluntvoice/In-Line' && github.ref == 'refs/heads/diagnostics/v050-f5-active-transaction-20261203'))
     runs-on: windows-2025
     timeout-minutes: 10
     steps:
@@ -230,14 +230,14 @@ jobs:
           if-no-files-found: warn
 
   f5-native:
-    if: github.event_name == 'workflow_dispatch' && inputs.f5_package_run != '' && github.repository == 'bluntvoice/In-Line' && github.ref == 'refs/heads/codex/v050-f1-f2-f3'
+    if: github.event_name == 'workflow_dispatch' && inputs.f5_package_run != '' && github.repository == 'bluntvoice/In-Line' && github.ref == 'refs/heads/diagnostics/v050-f5-active-transaction-20261203'
     runs-on: windows-2025
     timeout-minutes: 12
     strategy:
       fail-fast: false
       max-parallel: 4
       matrix:
-        scenario: [single, multiple, desktop, tray, uninstall, foreign-user, v8, v15, v16]
+        scenario: [desktop]
     steps:
       - uses: actions/checkout@v7
         with:
