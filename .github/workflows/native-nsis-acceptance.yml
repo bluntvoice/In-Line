@@ -31,7 +31,7 @@ concurrency:
 
 jobs:
   metadata-components:
-    if: github.event_name == 'workflow_dispatch' && inputs.f5_package_run == ''
+    if: github.event_name == 'workflow_dispatch' && (inputs.f5_package_run == '' || (github.repository == 'bluntvoice/In-Line' && github.ref == 'refs/heads/diagnostics/v050-f5-native-20261203'))
     runs-on: windows-2025
     timeout-minutes: 10
     steps:
