@@ -158,6 +158,15 @@ function Run-Wizard([string]$Exe, [string]$Label, [string]$Mode, [string]$Consen
                             $pattern = if ($Consent -eq 'yes') { '^(Yes|是)(\s*\([YN]\))?$' } else { '^(No|否)(\s*\([YN]\))?$' }
                             $button = Wizard-Button $window $pattern
                             if ($button) {
+                                if ($Scenario -eq 'multiple' -and $Consent -eq 'yes') {
+                                    foreach ($retry in 1..3) {
+                                        $attempt = Start-LabProgram (Join-Path $install 'in-line-mcp.exe') @() 'mcp' $lab
+                                        $script:clients.Add($attempt)
+                                        Assert-Lab ($attempt.WaitForExit(4500) -and $attempt.ExitCode -eq 78 -and
+                                            $attempt.StandardOutput.ReadToEnd().Length -eq 0 -and
+                                            $attempt.StandardError.ReadToEnd() -match '安装事务尚未完成') "host relaunch $retry hit the live maintenance barrier"
+                                    }
+                                }
                                 Press-WizardButton $button
                                 $action.consent = @{choice=$Consent; pid=$helper.Id; title=$state.Name}
                             }
@@ -299,6 +308,12 @@ try {
     }
 
     if ($Scenario -eq 'uninstall') {
+        $held = [IO.File]::Open((Join-Path $install 'WebView2Loader.dll'), 'Open', 'Read', 'Read')
+        try {
+            $blocked = Run-Wizard (Join-Path $install 'uninstall.exe') 'foreign file handle prevents uninstall' uninstall
+            Assert-Lab ('holder_unverified' -in $blocked.receipts.reason -and (Copy-ProgramState) -ceq $oldPrograms -and
+                @($targets | Where-Object HasExited).Count -eq 0) 'unknown holder stopped native uninstall without exiting targets'
+        } finally { $held.Dispose() }
         $removal = Run-Wizard (Join-Path $install 'uninstall.exe') 'running product uninstall' uninstall yes
         Assert-Lab (!(Test-Path -LiteralPath (Join-Path $install 'in-line.exe')) -and
             !(Test-Path -LiteralPath $registry) -and (Test-Path -LiteralPath $database)) 'native uninstall removed program and registration and kept synthetic database'
