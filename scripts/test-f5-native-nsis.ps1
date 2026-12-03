@@ -31,7 +31,7 @@ $operations = [Collections.Generic.List[object]]::new()
 $result = [ordered]@{
     scenario=$Scenario; candidateCommit=$ProductCommit; harnessCommit=$env:GITHUB_SHA
     image="$env:ImageOS/$env:ImageVersion"; packageSha256=$null
-    checks=$checks; processes=$processes; operations=$operations; failure=$null
+    checks=$checks; processes=$processes; operations=$operations; failure=$null; databaseChecks=@()
 }
 
 function Assert-Lab([bool]$Condition, [string]$Label) {
@@ -122,7 +122,7 @@ function Read-Receipt([string]$TempRoot) {
         try {
             $entry = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json
             [ordered]@{
-                reason=$entry.Reason; code=$entry.Code; rolledBack=$entry.RolledBack
+                reason=$entry.Reason; code=$entry.Code; rolledBack=$entry.RolledBack; message=$entry.Message
                 holders=@($entry.Holders | ForEach-Object { @{pid=$_.Pid; confirmed=$_.IdentityConfirmed} })
             }
         } catch [System.IO.IOException] {}
@@ -196,6 +196,9 @@ function Run-Wizard([string]$Exe, [string]$Label, [string]$Mode, [string]$Consen
                         $action.lastWindows += $view
                     }
                     $button = Wizard-Button $window '^(Next|Install|Uninstall|Finish|Close|OK|下一步|安装|卸载|完成|关闭|确定)\s*(?:\([A-Za-z]\))?\s*[<>]?$'
+                    if (!$button -and $view -and @($view.controls | Where-Object { $_.name -match '安装中止|卸载中止|Installation Aborted|Uninstallation Aborted' }).Count) {
+                        $button = Wizard-Button $window '^(Cancel|取消)\s*(?:\([A-Za-z]\))?$'
+                    }
                     if (!$button) { continue }
                     $name = $button.Current.Name
                     $key = "$($state.NativeWindowHandle)/$name"
@@ -248,6 +251,13 @@ function Assert-Payload {
     Assert-Lab (!(Test-Path -LiteralPath (Join-Path $install '.in-line-install-preparation'))) 'maintenance preparation cleared'
     Assert-Lab (!(Test-Path -LiteralPath (Join-Path $install '.in-line-install-transaction'))) 'transaction journal cleared'
 }
+function Use-SyntheticDatabase([string]$Action, [int]$Version) {
+    $text = node (Join-Path $PSScriptRoot 'f5-native-fixture.mjs') $Action $database $Version
+    Assert-Lab ($LASTEXITCODE -eq 0) "isolated SQLite $Action passed at schema $Version"
+    $check = $text | ConvertFrom-Json
+    Assert-Lab ($check.integrity -eq 'ok' -and $check.syntheticItemPreserved) 'synthetic item and database integrity verified'
+    $result.databaseChecks += @{phase=$Action; schema=$Version; integrity=$check.integrity}
+}
 function Copy-ProgramState {
     @(Get-ChildItem -LiteralPath $install -File |
         Where-Object { $_.Name -match '\.(exe|dll)$' } |
@@ -287,6 +297,7 @@ try {
     $first = Run-Wizard $seed 'initial clean installation' silent
     Assert-Lab ($first.exitCode -eq 0 -and (Test-Path -LiteralPath (Join-Path $install 'in-line.exe'))) 'clean NSIS installation succeeded'
     if (!$legacy) { Assert-Payload }
+    if ($Scenario -eq 'v8') { Use-SyntheticDatabase 'seed-v8' 8 }
     $oldPrograms = Copy-ProgramState
     $sidecar = Join-Path $install 'in-line-mcp.exe'
     $targets = @()
@@ -294,6 +305,7 @@ try {
         $gui = Start-LabProgram (Join-Path $install 'in-line.exe') @() 'gui' $lab
         Wait-Lab { Get-ProductWindow $gui.Id } 30 'actual GUI window did not open'
         Wait-Lab { Test-Path -LiteralPath $database } 15 'isolated GUI database unavailable'
+        Use-SyntheticDatabase 'seed' 16
         if ($Scenario -eq 'tray') {
             $window = Get-ProductWindow $gui.Id
             $window.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern).Close()
@@ -341,6 +353,7 @@ try {
         $removal = Run-Wizard (Join-Path $install 'uninstall.exe') 'running product uninstall' uninstall yes
         Assert-Lab (!(Test-Path -LiteralPath (Join-Path $install 'in-line.exe')) -and
             !(Test-Path -LiteralPath $registry) -and (Test-Path -LiteralPath $database)) 'native uninstall removed program and registration and kept synthetic database'
+        Use-SyntheticDatabase 'verify' 16
     } else {
         $upgrade = if ($legacy) {
             Run-Wizard $candidate 'approved legacy transition after normal disconnect' silent
@@ -353,6 +366,11 @@ try {
     Assert-Lab (@($targets | Where-Object { !$_.HasExited }).Count -eq 0) 'original target processes exited during installation or removal'
     if ($unrelated) { Assert-Lab (!$unrelated.HasExited) 'same-name sidecar outside the install root remains connected' }
     if ($Scenario -ne 'uninstall') {
+        if ($Scenario -in @('desktop','tray','v8')) {
+            $fresh = Start-LabProgram (Join-Path $install 'in-line.exe') @() 'gui-after-upgrade' $lab
+            Wait-Lab { Get-ProductWindow $fresh.Id } 35 'installed GUI did not start after upgrade'
+            Use-SyntheticDatabase 'verify' 16
+        }
         $connected = Probe-Mcp $sidecar 91
         Close-Mcp $connected
         $cli = Start-LabProgram (Join-Path $install 'in-line-cli.exe') @('--version','--format','json') 'cli' $lab
