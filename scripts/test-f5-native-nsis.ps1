@@ -88,7 +88,7 @@ function Wizard-Button($Window, [string]$Pattern) {
     $matches = foreach ($node in $Window.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)) {
         try {
             $state = $node.Current
-            $label = $state.Name.Replace('&','').Trim()
+            $label = ([string]$state.Name).Replace('&','').Trim()
             if ($state.ControlType -eq [Windows.Automation.ControlType]::Button -and $state.ClassName -eq 'Button' -and $state.IsEnabled -and
                 !$state.IsOffscreen -and $label -match $Pattern -and $state.NativeWindowHandle) {
                 $node
@@ -96,6 +96,21 @@ function Wizard-Button($Window, [string]$Pattern) {
         } catch [Windows.Automation.ElementNotAvailableException] {}
     }
     if (@($matches).Count -eq 1) { return $matches[0] }
+}
+function Describe-Wizard($Window) {
+    try {
+        $top = $Window.Current
+        $labels = foreach ($node in $Window.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)) {
+            try {
+                $item = $node.Current
+                if (!$item.IsOffscreen -and $item.Name -and
+                    $item.ControlType -in @([Windows.Automation.ControlType]::Text, [Windows.Automation.ControlType]::Button, [Windows.Automation.ControlType]::RadioButton)) {
+                    @{name=$item.Name; id=$item.AutomationId; enabled=$item.IsEnabled; control=$item.ControlType.ProgrammaticName}
+                }
+            } catch [Windows.Automation.ElementNotAvailableException] {}
+        }
+        return @{window=$top.Name; pid=$top.ProcessId; className=$top.ClassName; controls=@($labels | Select-Object -First 20)}
+    } catch [Windows.Automation.ElementNotAvailableException] { return $null }
 }
 function Press-WizardButton($Button) {
     if (![F5WizardNative]::PostMessage([IntPtr]$Button.Current.NativeWindowHandle, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)) {
@@ -122,7 +137,7 @@ function Run-Wizard([string]$Exe, [string]$Label, [string]$Mode, [string]$Consen
         uninstall { @() }
     }
     $program = Start-LabProgram $Exe $arguments "wizard-$Mode" $temp
-    $action = [ordered]@{label=$Label; mode=$Mode; pid=$program.Id; childPids=@(); exitCode=$null; consent=$null; buttons=@(); receipts=@()}
+    $action = [ordered]@{label=$Label; mode=$Mode; pid=$program.Id; childPids=@(); exitCode=$null; consent=$null; buttons=@(); receipts=@(); windows=@(); lastWindows=@()}
     $operations.Add($action)
     if ($Mode -eq 'silent') {
         Assert-Lab ($program.WaitForExit(120000)) "$Label completed"
@@ -175,6 +190,11 @@ function Run-Wizard([string]$Exe, [string]$Label, [string]$Mode, [string]$Consen
                     }
                     if ($state.ProcessId -ne $program.Id -and !$uninstallerBodies.ContainsKey([int]$state.ProcessId)) { continue }
                     if ($state.ClassName -ne '#32770') { continue }
+                    $view = Describe-Wizard $window
+                    if ($view) {
+                        $action.lastWindows = @($action.lastWindows | Where-Object { $_.className -ne $view.className -or $_.window -ne $view.window })
+                        $action.lastWindows += $view
+                    }
                     $button = Wizard-Button $window '^(Next|Install|Uninstall|Finish|Close|OK|下一步|安装|卸载|完成|关闭|确定)\s*(?:\([A-Za-z]\))?\s*[<>]?$'
                     if (!$button) { continue }
                     $name = $button.Current.Name
@@ -188,6 +208,7 @@ function Run-Wizard([string]$Exe, [string]$Label, [string]$Mode, [string]$Consen
                         if ($run -and $run.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern, [ref]$toggle) -and
                             $toggle.Current.ToggleState -eq [Windows.Automation.ToggleState]::On) { $toggle.Toggle() }
                     }
+                    if ($view) { $action.windows += $view }
                     Press-WizardButton $button
                     $action.buttons += $name
                     $lastButton = $key
@@ -198,6 +219,7 @@ function Run-Wizard([string]$Exe, [string]$Label, [string]$Mode, [string]$Consen
             if ($program.HasExited -and ($Mode -ne 'uninstall' -or ($uninstallerBodies.Count -and !$activeChildren.Count))) { break }
             Start-Sleep -Milliseconds 180
         } while ([DateTime]::UtcNow -lt $until)
+        $action.receipts = @(Read-Receipt $temp)
         Assert-Lab ($program.HasExited -and ($Mode -ne 'uninstall' -or ($uninstallerBodies.Count -gt 0 -and !$activeChildren.Count))) "$Label native wizard completed"
         if ($Consent) { Assert-Lab ($action.consent.choice -eq $Consent) "$Label real consent clicked" }
     }
@@ -287,7 +309,9 @@ try {
         # Original binaries remain untouched. Use the client's ordinary stdin EOF.
         $witness = Start-LabProgram $sidecar @() 'mcp' $lab
         $clients.Add($witness)
-        Assert-Lab (!$witness.WaitForExit(1500)) 'legacy sidecar holds its original image'
+        $closed = $witness.WaitForExit(1500)
+        if ($closed) { $result.legacyStartupDiagnostic = $witness.StandardError.ReadToEnd() }
+        Assert-Lab (!$closed) 'legacy sidecar holds its original image'
         $refusal = Run-Wizard $candidate 'legacy interactive upgrade with holder' install
         Assert-Lab (!$witness.HasExited -and (Copy-ProgramState) -ceq $oldPrograms -and
             'legacy_holder' -in $refusal.receipts.reason) 'legacy offer stops and preserves old program set'
