@@ -55,7 +55,7 @@ function Start-LabProgram([string]$Path, [string[]]$Arguments, [string]$Tag, [st
         if ($key -match 'TOKEN|SECRET|PASSWORD|CREDENTIAL|^IN_LINE_MCP_') { [void]$info.Environment.Remove($key) }
     }
     foreach ($argument in $Arguments) { $info.ArgumentList.Add($argument) }
-    if ($Tag -eq 'mcp') {
+    if ($Tag -in @('mcp','cli-input')) {
         $info.CreateNoWindow = $true
         $info.RedirectStandardInput = $true
         $info.StandardInputEncoding = [Text.UTF8Encoding]::new($false)
@@ -85,6 +85,17 @@ function Get-ProductWindow([int]$ProcessId) {
             if ($state.ProcessId -eq $ProcessId -and !$state.IsOffscreen -and $state.Name -eq 'In Line｜排着呢') {
                 return $window
             }
+        } catch [Windows.Automation.ElementNotAvailableException] {}
+    }
+}
+function Get-ReadyMainWindow([int]$ProcessId) {
+    $window = Get-ProductWindow $ProcessId
+    if (!$window) { return }
+    foreach ($node in $window.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)) {
+        try {
+            $state = $node.Current
+            if ($state.ControlType -eq [Windows.Automation.ControlType]::Button -and
+                $state.IsEnabled -and !$state.IsOffscreen -and $state.Name -match '^新增取号') { return $window }
         } catch [Windows.Automation.ElementNotAvailableException] {}
     }
 }
@@ -143,6 +154,7 @@ function Run-Wizard([string]$Exe, [string]$Label, [string]$Mode, [string]$Consen
     $program = Start-LabProgram $Exe $arguments "wizard-$Mode" $temp
     $action = [ordered]@{label=$Label; mode=$Mode; pid=$program.Id; childPids=@(); exitCode=$null; consent=$null; buttons=@(); receipts=@(); windows=@(); lastWindows=@()}
     $operations.Add($action)
+    $cliInput = $null
     if ($Mode -eq 'silent') {
         Assert-Lab ($program.WaitForExit(120000)) "$Label completed"
     } else {
@@ -186,8 +198,18 @@ function Run-Wizard([string]$Exe, [string]$Label, [string]$Mode, [string]$Consen
                                             $attempt.StandardError.ReadToEnd() -match '安装事务尚未完成') "host relaunch $retry hit the live maintenance barrier"
                                     }
                                 }
+                                if ($cliInput) {
+                                    Assert-Lab (!$cliInput.HasExited) 'in-flight CLI was alive when consent was obtained'
+                                }
                                 Press-WizardButton $button
                                 $action.consent = @{choice=$Consent; pid=$helper.Id; title=$state.Name}
+                                if ($cliInput) {
+                                    $cliInput.StandardInput.Close()
+                                    Assert-Lab ($cliInput.WaitForExit(10000)) 'CLI exited naturally after its input closed'
+                                    $reply = $cliInput.StandardOutput.ReadToEnd() | ConvertFrom-Json
+                                    Assert-Lab ($cliInput.ExitCode -ne 0 -and $reply.error.code -eq 'invalid_arguments') 'CLI produced its normal bounded input error'
+                                    $action.cliExit = @{pid=$cliInput.Id;code=$cliInput.ExitCode;error=$reply.error.code}
+                                }
                             }
                         }
                         continue
@@ -229,6 +251,13 @@ function Run-Wizard([string]$Exe, [string]$Label, [string]$Mode, [string]$Consen
                             throw 'Cannot invoke the verified wizard completion command.'
                         }
                     } else {
+                        if ($Scenario -eq 'multiple' -and $Mode -eq 'install' -and $Consent -eq 'yes' -and !$cliInput -and
+                            $view.controls.name -contains '选择安装位置' -and $name -match 'Next|下一步') {
+                            $cliExe = Join-Path $install 'in-line-cli.exe'
+                            $cliInput = Start-LabProgram $cliExe @('data','backup','--format','json','--execute','--input','-') 'cli-input' $lab
+                            $script:clients.Add($cliInput)
+                            Assert-Lab (!$cliInput.WaitForExit(200)) 'real CLI is blocked waiting for synthetic input before preflight'
+                        }
                         Press-WizardButton $button
                     }
                     if ($view) { $action.windows += $view }
@@ -322,7 +351,8 @@ try {
     $targets = @()
     if ($Scenario -in @('desktop','tray','uninstall')) {
         $gui = Start-LabProgram (Join-Path $install 'in-line.exe') @() 'gui' $lab
-        Wait-Lab { Get-ProductWindow $gui.Id } 30 'actual GUI window did not open'
+        Wait-Lab { Get-ReadyMainWindow $gui.Id } 40 'actual GUI renderer did not become ready'
+        Assert-Lab ($true) 'main WebView reached ready task controls'
         Wait-Lab { Test-Path -LiteralPath $database } 15 'isolated GUI database unavailable'
         Use-SyntheticDatabase 'seed' 16
         if ($Scenario -eq 'tray') {
@@ -387,7 +417,7 @@ try {
     if ($Scenario -ne 'uninstall') {
         if ($Scenario -in @('desktop','tray','v8')) {
             $fresh = Start-LabProgram (Join-Path $install 'in-line.exe') @() 'gui-after-upgrade' $lab
-            Wait-Lab { Get-ProductWindow $fresh.Id } 35 'installed GUI did not start after upgrade'
+            Wait-Lab { Get-ReadyMainWindow $fresh.Id } 40 'installed GUI renderer did not start after upgrade'
             Use-SyntheticDatabase 'verify' 16
         }
         $connected = Probe-Mcp $sidecar 91
