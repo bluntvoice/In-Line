@@ -333,8 +333,10 @@ function Invoke-McpTool($Client, [int]$Id, [string]$Tool, [hashtable]$Arguments)
     $pending = $Client.StandardOutput.ReadLineAsync()
     Assert-Lab ($pending.Wait(25000)) "authenticated MCP tool $Tool responded"
     $reply = $pending.Result | ConvertFrom-Json
-    Assert-Lab ($reply.id -eq $Id -and !$reply.error -and !$reply.result.isError -and $null -ne $reply.result.structuredContent) "authenticated MCP tool $Tool completed"
-    return $reply.result.structuredContent
+    $envelope = $reply.result.structuredContent
+    Assert-Lab ($reply.id -eq $Id -and !$reply.error -and !$reply.result.isError -and
+        $envelope.status -eq 'ok' -and $null -ne $envelope.data) "authenticated MCP tool $Tool completed"
+    return $envelope.data
 }
 function Verify-InstalledAuthorization([string]$Sidecar, [hashtable]$Grant) {
     $connected = Probe-Mcp $Sidecar 92 $Grant
