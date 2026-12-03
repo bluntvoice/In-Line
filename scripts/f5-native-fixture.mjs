@@ -55,7 +55,7 @@ function seedRow(db) {
   db.exec('COMMIT');
 }
 
-assert(['seed-v8', 'seed', 'verify'].includes(operation));
+assert(['seed-v8', 'seed', 'verify', 'verify-settings', 'verify-mcp-backup'].includes(operation));
 assert(version === 8 || version === 16);
 if (operation === 'seed-v8') {
   assert.equal(version, 8);
@@ -65,18 +65,32 @@ if (operation === 'seed-v8') {
   assert(existsSync(file), 'expected an existing isolated database');
 }
 
-const db = new DatabaseSync(file, { readOnly: operation === 'verify' });
+const db = new DatabaseSync(file, { readOnly: operation.startsWith('verify') });
 try {
   db.exec('PRAGMA busy_timeout=5000');
   if (operation === 'seed-v8') createV8(db);
   assert.equal(schemaVersion(db), version);
-  if (operation !== 'verify') seedRow(db);
+  if (!operation.startsWith('verify')) seedRow(db);
+  if (operation === 'seed' && version === 16) {
+    db.exec('INSERT INTO f4_settings VALUES (1, 0) ON CONFLICT(singleton) DO UPDATE SET enabled=excluded.enabled');
+  }
   assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
   const actual = db.prepare('SELECT id,title,department,contact,task_type AS taskType FROM tasks WHERE id=?').get(row.id);
   assert.deepEqual({ ...actual }, row);
   assert.equal(db.prepare('SELECT count(*) AS total FROM task_queue_entries WHERE task_id=?').get(row.id).total, 1);
-  console.log(JSON.stringify({ version, integrity: 'ok', syntheticItemPreserved: true }));
+  const archived = operation === 'verify-mcp-backup';
+  if (archived) {
+    const tables = ['f4_task_samples', 'f4_task_origin', 'f4_name_resets', 'f4_seen_epochs',
+      'f4_pauses', 'f4_evidence', 'f4_settings', 'f4_import_identity'];
+    for (const table of tables) {
+      assert.equal(db.prepare('SELECT count(*) AS total FROM ' + table).get().total, 0);
+    }
+    assert.equal(db.prepare('SELECT count(*) AS total FROM f4_archive_marker').get().total, 1);
+  } else if (operation === 'verify-settings') {
+    assert.equal(db.prepare('SELECT enabled FROM f4_settings WHERE singleton=1').get().enabled, 0);
+  }
+  console.log(JSON.stringify({ version, integrity: 'ok', syntheticItemPreserved: true, privateStateExcluded: archived }));
 } finally {
   db.close();
 }

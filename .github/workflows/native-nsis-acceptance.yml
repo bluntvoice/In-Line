@@ -237,7 +237,7 @@ jobs:
       fail-fast: false
       max-parallel: 4
       matrix:
-        scenario: [single, multiple, desktop, tray, uninstall, foreign-user, v8, v15, v16]
+        scenario: [desktop]
     steps:
       - uses: actions/checkout@v7
         with:

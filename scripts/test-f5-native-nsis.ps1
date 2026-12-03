@@ -45,7 +45,7 @@ function Assert-Lab([bool]$Condition, [string]$Label) {
 function Read-Hash([string]$Path) {
     (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
 }
-function Start-LabProgram([string]$Path, [string[]]$Arguments, [string]$Tag, [string]$TempRoot) {
+function Start-LabProgram([string]$Path, [string[]]$Arguments, [string]$Tag, [string]$TempRoot, [hashtable]$Grant) {
     $info = [Diagnostics.ProcessStartInfo]::new($Path)
     $info.UseShellExecute = $false
     $info.WorkingDirectory = Split-Path -Parent $Path
@@ -53,6 +53,10 @@ function Start-LabProgram([string]$Path, [string[]]$Arguments, [string]$Tag, [st
     $info.Environment['TEMP'] = $TempRoot
     foreach ($key in @($info.Environment.Keys)) {
         if ($key -match 'TOKEN|SECRET|PASSWORD|CREDENTIAL|^IN_LINE_MCP_') { [void]$info.Environment.Remove($key) }
+    }
+    if ($Grant) {
+        $info.Environment['IN_LINE_MCP_CLIENT_ID'] = $Grant.clientId
+        $info.Environment['IN_LINE_MCP_TOKEN'] = $Grant.token
     }
     foreach ($argument in $Arguments) { $info.ArgumentList.Add($argument) }
     if ($Tag -in @('mcp','cli-input')) {
@@ -289,11 +293,72 @@ function Initialize-Mcp($Client, [int]$Number) {
     $reply = $pending.Result | ConvertFrom-Json
     Assert-Lab ($reply.id -eq $Number -and $null -ne $reply.result.protocolVersion -and !$Client.HasExited) "MCP $Number remains connected"
 }
-function Probe-Mcp([string]$Executable, [int]$Number) {
-    $client = Start-LabProgram $Executable @() 'mcp' $lab
+function Probe-Mcp([string]$Executable, [int]$Number, [hashtable]$Grant) {
+    $client = Start-LabProgram $Executable @() 'mcp' $lab $Grant
     $script:clients.Add($client)
     Initialize-Mcp $client $Number
     return $client
+}
+function Seed-SyntheticAuthorization {
+    Add-Type -AssemblyName System.Security.Cryptography.ProtectedData
+    $authPath = Join-Path $env:USERPROFILE '.in-line/mcp-security/authorization.dpapi'
+    Wait-Lab { Test-Path -LiteralPath $authPath -PathType Leaf } 15 'host did not create an isolated authorization store'
+    $scope = [Security.Cryptography.DataProtectionScope]::CurrentUser
+    $bytes = [Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($authPath),$null,$scope)
+    $token = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).ToLowerInvariant()
+    $clientId = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).ToLowerInvariant()
+    try {
+        $state = [Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json
+        Assert-Lab ($state.clients.Count -eq 0 -and $state.sid -eq [Security.Principal.WindowsIdentity]::GetCurrent().User.Value) 'authorization fixture is an empty synthetic current-user store'
+        $digest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($token))).ToLowerInvariant()
+        $rights = @{regularRead=$true;fullRead=$false;write=$true}
+        $state.groups = $rights
+        $state.clients = @(@{
+            id=$clientId;name='F5 合成授权';kind='codex';tokenHash=$digest;revoked=$false
+            permissions=$rights;scope=@{departments=@('海运业务部');taskTypes=$null}
+        })
+        $state.revision++
+        $encoded = [Text.Encoding]::UTF8.GetBytes(($state | ConvertTo-Json -Depth 15 -Compress))
+        try { [IO.File]::WriteAllBytes($authPath,[Security.Cryptography.ProtectedData]::Protect($encoded,$null,$scope)) }
+        finally { [Array]::Clear($encoded) }
+    } finally { [Array]::Clear($bytes) }
+    return @{file=$authPath; digest=(Read-Hash $authPath); clientId=$clientId; token=$token}
+}
+function Invoke-McpTool($Client, [int]$Id, [string]$Tool, [hashtable]$Arguments) {
+    $request = @{jsonrpc='2.0';id=$Id;method='tools/call';params=@{name=$Tool;arguments=$Arguments}}
+    $Client.StandardInput.WriteLine(($request | ConvertTo-Json -Depth 9 -Compress))
+    $Client.StandardInput.Flush()
+    $pending = $Client.StandardOutput.ReadLineAsync()
+    Assert-Lab ($pending.Wait(25000)) "authenticated MCP tool $Tool responded"
+    $reply = $pending.Result | ConvertFrom-Json
+    Assert-Lab ($reply.id -eq $Id -and !$reply.error -and !$reply.result.isError -and $null -ne $reply.result.structuredContent) "authenticated MCP tool $Tool completed"
+    return $reply.result.structuredContent
+}
+function Verify-InstalledAuthorization([string]$Sidecar, [hashtable]$Grant) {
+    $connected = Probe-Mcp $Sidecar 92 $Grant
+    try {
+        $connected.StandardInput.WriteLine('{"jsonrpc":"2.0","method":"notifications/initialized"}')
+        $connected.StandardInput.Flush()
+        $capabilities = Invoke-McpTool $connected 93 'get_capabilities' @{}
+        Assert-Lab ($capabilities.clientId -eq $Grant.clientId -and $capabilities.permissions.write -and
+            !$capabilities.permissions.fullRead -and $capabilities.scope.departments -contains '海运业务部' -and
+            $capabilities.schemaVersion -eq 16 -and $capabilities.mcpVersion -eq 1) 'original synthetic authorization reconnects with its original scope'
+        $request = @{action='backup';idempotencyKey='f5-native-backup-privacy';reason='合成回归备份'
+            intent=@{summary='合成回归备份';explicitUserRequest=$true;confirmedRealWork=$true}}
+        $backup = Invoke-McpTool $connected 94 'manage_business_data' $request
+        $replayed = Invoke-McpTool $connected 95 'manage_business_data' $request
+        Assert-Lab ($backup.artifactName -cmatch '^manual-mcp-[a-f0-9]+\.db$' -and $replayed.replayed -and
+            $replayed.artifactName -eq $backup.artifactName) 'actual installed MCP replays the same backup'
+        $artifacts = Join-Path (Split-Path -Parent $database) 'backups/mcp-created'
+        $archive = Join-Path $artifacts $backup.artifactName
+        $all = @(Get-ChildItem -LiteralPath $artifacts -Filter '*.db' -File)
+        Assert-Lab ($all.Count -eq 1 -and (Test-Path -LiteralPath $archive -PathType Leaf)) 'one real backup artifact persisted'
+        $verified = node (Join-Path $PSScriptRoot 'f5-native-fixture.mjs') verify-mcp-backup $archive 16
+        Assert-Lab ($LASTEXITCODE -eq 0) 'installed MCP backup contains business data and excludes private F4 state'
+        $result.mcpPrivacy = $verified | ConvertFrom-Json
+    } finally {
+        Close-Mcp $connected
+    }
 }
 function Verify-ForeignAccount([string]$Candidate, [string]$Sidecar, [string]$OriginalState) {
     $name = 'f5_' + [guid]::NewGuid().ToString('N').Substring(0,16)
@@ -422,12 +487,14 @@ try {
         return
     }
     $targets = @()
+    $grant = $null
     if ($Scenario -in @('desktop','tray','uninstall')) {
         $gui = Start-LabProgram (Join-Path $install 'in-line.exe') @() 'gui' $lab
         Wait-Lab { Get-ReadyMainWindow $gui.Id } 40 'actual GUI renderer did not become ready'
         Assert-Lab ($true) 'main WebView reached ready task controls'
         Wait-Lab { Test-Path -LiteralPath $database } 15 'isolated GUI database unavailable'
         Use-SyntheticDatabase 'seed' 16
+        if ($Scenario -eq 'desktop') { $grant = Seed-SyntheticAuthorization }
         if ($Scenario -eq 'tray') {
             $window = Get-ProductWindow $gui.Id
             $window.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern).Close()
@@ -494,6 +561,7 @@ try {
     Assert-Lab (@($targets | Where-Object { !$_.HasExited }).Count -eq 0) 'original target processes exited during installation or removal'
     if ($unrelated) { Assert-Lab (!$unrelated.HasExited) 'same-name sidecar outside the install root remains connected' }
     if ($Scenario -ne 'uninstall') {
+        if ($grant) { Assert-Lab ((Read-Hash $grant.file) -eq $grant.digest) 'installer preserved the original authorization bytes' }
         if ($Scenario -in @('desktop','tray','v8')) {
             $fresh = Start-LabProgram (Join-Path $install 'in-line.exe') @() 'gui-after-upgrade' $lab
             Wait-Lab { Get-ReadyMainWindow $fresh.Id } 40 'installed GUI renderer did not start after upgrade'
@@ -501,6 +569,10 @@ try {
         }
         $connected = Probe-Mcp $sidecar 91
         Close-Mcp $connected
+        if ($grant) {
+            Use-SyntheticDatabase 'verify-settings' 16
+            Verify-InstalledAuthorization $sidecar $grant
+        }
         $cli = Start-LabProgram (Join-Path $install 'in-line-cli.exe') @('--version','--format','json') 'cli' $lab
         Assert-Lab ($cli.WaitForExit(15000) -and $cli.ExitCode -eq 0) 'installed CLI starts after maintenance'
     }
