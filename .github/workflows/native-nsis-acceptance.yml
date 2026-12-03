@@ -18,6 +18,9 @@ on:
         description: Optional prior successful package job from this workflow; same product SHA required
         default: ""
 
+      f5_package_run:
+        description: Successful formal branch dev-build run for F5 native acceptance
+        default: ""
 permissions:
   contents: read
   actions: read
@@ -28,7 +31,7 @@ concurrency:
 
 jobs:
   metadata-components:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && inputs.f5_package_run == ''
     runs-on: windows-2025
     timeout-minutes: 10
     steps:
@@ -55,7 +58,7 @@ jobs:
           retention-days: 14
 
   package:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && inputs.f5_package_run == ''
     runs-on: windows-2025
     timeout-minutes: 60
     outputs:
@@ -225,3 +228,77 @@ jobs:
           path: release/native-nsis-${{ matrix.scenario }}/
           retention-days: 14
           if-no-files-found: warn
+
+  f5-native:
+    if: github.event_name == 'workflow_dispatch' && inputs.f5_package_run != '' && github.repository == 'bluntvoice/In-Line' && github.ref == 'refs/heads/diagnostics/v050-f5-native-20261203'
+    runs-on: windows-2025
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        scenario: [single, multiple, desktop, tray, uninstall, v8, v15, v16]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Acquire only the verified formal branch candidate and paired legacy witness
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE_RUN: ${{ inputs.f5_package_run }}
+          PRODUCT_REF: ${{ inputs.product_ref }}
+          SCENARIO: ${{ matrix.scenario }}
+        run: |
+          if ($env:PACKAGE_RUN -cnotmatch '^[0-9]+$' -or $env:PRODUCT_REF -cnotmatch '^[a-f0-9]{40}$') { throw 'Numeric build run and complete product SHA required' }
+          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'Harness checkout mismatch' }
+          git merge-base --is-ancestor $env:PRODUCT_REF HEAD
+          if ($LASTEXITCODE) { throw 'Product checkout does not belong to the formal integration lineage' }
+          $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:PACKAGE_RUN" | ConvertFrom-Json
+          if ($LASTEXITCODE -or $run.path -ne '.github/workflows/dev-build.yml' -or $run.event -ne 'workflow_dispatch' -or
+              $run.head_branch -ne 'codex/v050-f1-f2-f3' -or $run.head_sha -ne $env:PRODUCT_REF -or $run.conclusion -ne 'success') {
+            throw 'Development installer run must be successful and built from the exact formal branch SHA'
+          }
+          $dest = Join-Path $env:RUNNER_TEMP 'f5-package'
+          gh run download $env:PACKAGE_RUN --repo $env:GITHUB_REPOSITORY --name "In-Line-dev-windows-x64-$env:PRODUCT_REF" --dir $dest
+          if ($LASTEXITCODE) { throw 'Cannot download the verified candidate artifact' }
+          switch ($env:SCENARIO) {
+            v8 {
+              $baseline = Join-Path $dest 'baseline-v8.exe'
+              Invoke-WebRequest 'https://github.com/bluntvoice/In-Line/releases/download/v0.4.0/In.Line_0.4.0_x64-setup.exe' -OutFile $baseline
+              $expected = 'F8E0BF5D1EC4EF1C4759579713AA8CA49BE05624ACD74C50AF49A62B30842F68'
+            }
+            {$_ -in @('v15','v16')} {
+              $oldRun, $oldSha, $expected = if ($_ -eq 'v15') {
+                @('46341576057', '42271c6f89cb00f6e5d043d2ba7ad5d3105bd2cc', 'A1F2D73E00EA655C5798C22D03D6BFA7DA0143241958EB129BCB82BBA6B7FB01')
+              } else {
+                @('46592054370', '786395b5352a2f76473198706583887a59bd3d7c', '87EABD74F0FCFA3D8B636F3D0C73D7B240C57927043D35CC299F6F614AC95961')
+              }
+              $history = Join-Path $env:RUNNER_TEMP 'f5-historic-package'
+              gh run download $oldRun --repo $env:GITHUB_REPOSITORY --name "In-Line-dev-windows-x64-$oldSha" --dir $history
+              if ($LASTEXITCODE) { throw 'Cannot download the pinned historical package' }
+              $oldExe = @(Get-ChildItem -LiteralPath $history -Recurse -File -Filter '*-setup.exe')
+              if ($oldExe.Count -ne 1) { throw 'Expected one original historical installer' }
+              $baseline = Join-Path $dest "baseline-$env:SCENARIO.exe"
+              Copy-Item -LiteralPath $oldExe[0].FullName -Destination $baseline
+            }
+          }
+          if ($env:SCENARIO -in @('v8','v15','v16') -and (Get-FileHash -LiteralPath $baseline).Hash -ne $expected) {
+            throw 'Historical installer SHA-256 mismatch'
+          }
+      - name: Run real NSIS in a fresh Windows desktop
+        shell: pwsh
+        env:
+          PRODUCT_REF: ${{ inputs.product_ref }}
+          SCENARIO: ${{ matrix.scenario }}
+        run: |
+          pwsh -NoProfile -STA -File scripts/test-f5-native-nsis.ps1 -Scenario $env:SCENARIO -ProductCommit $env:PRODUCT_REF -PackageDirectory "$env:RUNNER_TEMP/f5-package" -OutputDirectory release/f5-native
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Upload sanitized native evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: f5-native-${{ matrix.scenario }}
+          path: release/f5-native/
+          if-no-files-found: warn
+          retention-days: 14

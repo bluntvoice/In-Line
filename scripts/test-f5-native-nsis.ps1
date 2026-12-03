@@ -1,0 +1,330 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][ValidateSet('single','multiple','desktop','tray','uninstall','v8','v15','v16')][string]$Scenario,
+    [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{40}$')][string]$ProductCommit,
+    [Parameter(Mandatory)][string]$PackageDirectory,
+    [Parameter(Mandatory)][string]$OutputDirectory
+)
+$ErrorActionPreference = 'Stop'
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
+    $env:RUNNER_OS -ne 'Windows' -or $env:GITHUB_REPOSITORY -ne 'bluntvoice/In-Line' -or
+    $env:GITHUB_REF -ne 'refs/heads/diagnostics/v050-f5-native-20261203') {
+    throw 'F5 native acceptance requires the approved hosted Windows workflow.'
+}
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class F5WizardNative {
+    [DllImport("user32.dll", SetLastError=true)]
+    public static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+}
+'@
+
+$lab = Join-Path $env:RUNNER_TEMP ('inline-f5-' + [guid]::NewGuid().ToString('N'))
+$install = Join-Path $lab 'install'
+$database = Join-Path $env:APPDATA 'in-line/inline.db'
+$registry = 'HKCU:/Software/Microsoft/Windows/CurrentVersion/Uninstall/In Line'
+$checks = [Collections.Generic.List[object]]::new()
+$processes = [Collections.Generic.List[object]]::new()
+$operations = [Collections.Generic.List[object]]::new()
+$result = [ordered]@{
+    scenario=$Scenario; candidateCommit=$ProductCommit; harnessCommit=$env:GITHUB_SHA
+    image="$env:ImageOS/$env:ImageVersion"; packageSha256=$null
+    checks=$checks; processes=$processes; operations=$operations; failure=$null
+}
+
+function Assert-Lab([bool]$Condition, [string]$Label) {
+    $checks.Add(@{label=$Label; passed=$Condition})
+    if (!$Condition) { throw $Label }
+}
+function Read-Hash([string]$Path) {
+    (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+}
+function Start-LabProgram([string]$Path, [string[]]$Arguments, [string]$Tag, [string]$TempRoot) {
+    $info = [Diagnostics.ProcessStartInfo]::new($Path)
+    $info.UseShellExecute = $false
+    $info.WorkingDirectory = Split-Path -Parent $Path
+    $info.Environment['TMP'] = $TempRoot
+    $info.Environment['TEMP'] = $TempRoot
+    foreach ($key in @($info.Environment.Keys)) {
+        if ($key -match 'TOKEN|SECRET|PASSWORD|CREDENTIAL|^IN_LINE_MCP_') { [void]$info.Environment.Remove($key) }
+    }
+    foreach ($argument in $Arguments) { $info.ArgumentList.Add($argument) }
+    if ($Tag -eq 'mcp') {
+        $info.CreateNoWindow = $true
+        $info.RedirectStandardInput = $true
+        $info.StandardInputEncoding = [Text.UTF8Encoding]::new($false)
+        $info.RedirectStandardOutput = $true
+        $info.RedirectStandardError = $true
+    }
+    $process = [Diagnostics.Process]::Start($info)
+    $processes.Add(@{tag=$Tag; pid=$process.Id; image=(Split-Path -Leaf $Path); started=$process.StartTime.ToUniversalTime().ToString('o')})
+    return $process
+}
+function Wait-Lab([scriptblock]$Probe, [int]$Seconds, [string]$Label) {
+    $until = [DateTime]::UtcNow.AddSeconds($Seconds)
+    do {
+        if (& $Probe) { return }
+        Start-Sleep -Milliseconds 180
+    } while ([DateTime]::UtcNow -lt $until)
+    throw $Label
+}
+function Window-List {
+    $root = [Windows.Automation.AutomationElement]::RootElement
+    $root.FindAll([Windows.Automation.TreeScope]::Children, [Windows.Automation.Condition]::TrueCondition)
+}
+function Get-ProductWindow([int]$ProcessId) {
+    foreach ($window in (Window-List)) {
+        try {
+            $state = $window.Current
+            if ($state.ProcessId -eq $ProcessId -and !$state.IsOffscreen -and $state.Name -eq 'In Line｜排着呢') {
+                return $window
+            }
+        } catch [Windows.Automation.ElementNotAvailableException] {}
+    }
+}
+function Wizard-Button($Window, [string]$Pattern) {
+    $matches = foreach ($node in $Window.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)) {
+        try {
+            $state = $node.Current
+            $label = $state.Name.Replace('&','').Trim()
+            if ($state.ControlType -eq [Windows.Automation.ControlType]::Button -and $state.ClassName -eq 'Button' -and $state.IsEnabled -and
+                !$state.IsOffscreen -and $label -match $Pattern -and $state.NativeWindowHandle) {
+                $node
+            }
+        } catch [Windows.Automation.ElementNotAvailableException] {}
+    }
+    if (@($matches).Count -eq 1) { return $matches[0] }
+}
+function Press-WizardButton($Button) {
+    if (![F5WizardNative]::PostMessage([IntPtr]$Button.Current.NativeWindowHandle, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)) {
+        throw 'Cannot invoke the verified visible wizard button.'
+    }
+}
+function Read-Receipt([string]$TempRoot) {
+    foreach ($file in Get-ChildItem -LiteralPath $TempRoot -File -Filter 'In-Line-install-*.json') {
+        try {
+            $entry = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json
+            [ordered]@{
+                reason=$entry.Reason; code=$entry.Code; rolledBack=$entry.RolledBack
+                holders=@($entry.Holders | ForEach-Object { @{pid=$_.Pid; confirmed=$_.IdentityConfirmed} })
+            }
+        } catch [System.IO.IOException] {}
+    }
+}
+function Run-Wizard([string]$Exe, [string]$Label, [string]$Mode, [string]$Consent = '') {
+    $temp = Join-Path $lab ('attempt-' + $operations.Count)
+    [void][IO.Directory]::CreateDirectory($temp)
+    $arguments = switch ($Mode) {
+        silent { @('/S', "/D=$install") }
+        install { @("/D=$install") }
+        uninstall { @() }
+    }
+    $program = Start-LabProgram $Exe $arguments "wizard-$Mode" $temp
+    $action = [ordered]@{label=$Label; mode=$Mode; pid=$program.Id; childPids=@(); exitCode=$null; consent=$null; buttons=@(); receipts=@()}
+    $operations.Add($action)
+    if ($Mode -eq 'silent') {
+        Assert-Lab ($program.WaitForExit(120000)) "$Label completed"
+    } else {
+        $until = [DateTime]::UtcNow.AddSeconds(110)
+        $lastButton = ''
+        $lastPress = [DateTime]::MinValue
+        $uninstallerBodies = @{}
+        do {
+            if ($Mode -eq 'uninstall' -and !$uninstallerBodies.Count) {
+                $descendants = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($program.Id)"
+                foreach ($body in $descendants) {
+                    if ($body.ExecutablePath -and $body.ExecutablePath.StartsWith($temp + '\', [StringComparison]::OrdinalIgnoreCase)) {
+                        $child = Get-Process -Id $body.ProcessId -ErrorAction SilentlyContinue
+                        if ($child -and $child.StartTime -ge $program.StartTime) {
+                            $uninstallerBodies[$child.Id] = $child
+                            $action.childPids += $child.Id
+                        }
+                    }
+                }
+            }
+            foreach ($window in (Window-List)) {
+                try {
+                    $state = $window.Current
+                    if ($state.IsOffscreen) { continue }
+                    if ($state.Name -ceq 'In Line 安装维护') {
+                        $helper = Get-Process -Id $state.ProcessId -ErrorAction SilentlyContinue
+                        if (!$helper -or !$helper.Path -or
+                            (Split-Path -Leaf $helper.Path) -ne 'inline-maintenance-consent.exe' -or
+                            !$helper.Path.StartsWith($temp + '\', [StringComparison]::OrdinalIgnoreCase)) { continue }
+                        Assert-Lab ($Consent -in @('yes','no')) "$Label requested interactive confirmation as expected"
+                        if (!$action.consent) {
+                            $pattern = if ($Consent -eq 'yes') { '^(Yes|是)(\s*\([YN]\))?$' } else { '^(No|否)(\s*\([YN]\))?$' }
+                            $button = Wizard-Button $window $pattern
+                            if ($button) {
+                                Press-WizardButton $button
+                                $action.consent = @{choice=$Consent; pid=$helper.Id; title=$state.Name}
+                            }
+                        }
+                        continue
+                    }
+                    if ($state.ProcessId -ne $program.Id -and !$uninstallerBodies.ContainsKey([int]$state.ProcessId)) { continue }
+                    if ($state.ClassName -ne '#32770') { continue }
+                    $button = Wizard-Button $window '^(Next|Install|Uninstall|Finish|Close|OK|下一步|安装|卸载|完成|关闭|确定)\s*(?:\([A-Za-z]\))?\s*[<>]?$'
+                    if (!$button) { continue }
+                    $name = $button.Current.Name
+                    $key = "$($state.NativeWindowHandle)/$name"
+                    if ($key -eq $lastButton -and ([DateTime]::UtcNow-$lastPress).TotalSeconds -lt 2) { continue }
+                    if ($name -match 'Finish|完成') {
+                        $run = $window.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition) |
+                            Where-Object { $_.Current.ControlType -eq [Windows.Automation.ControlType]::CheckBox -and $_.Current.Name -match 'Run In Line|运行 In Line' } |
+                            Select-Object -First 1
+                        $toggle = $null
+                        if ($run -and $run.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern, [ref]$toggle) -and
+                            $toggle.Current.ToggleState -eq [Windows.Automation.ToggleState]::On) { $toggle.Toggle() }
+                    }
+                    Press-WizardButton $button
+                    $action.buttons += $name
+                    $lastButton = $key
+                    $lastPress = [DateTime]::UtcNow
+                } catch [Windows.Automation.ElementNotAvailableException] {}
+            }
+            $activeChildren = @($uninstallerBodies.Values | Where-Object { !$_.HasExited })
+            if ($program.HasExited -and ($Mode -ne 'uninstall' -or ($uninstallerBodies.Count -and !$activeChildren.Count))) { break }
+            Start-Sleep -Milliseconds 180
+        } while ([DateTime]::UtcNow -lt $until)
+        Assert-Lab ($program.HasExited -and ($Mode -ne 'uninstall' -or ($uninstallerBodies.Count -gt 0 -and !$activeChildren.Count))) "$Label native wizard completed"
+        if ($Consent) { Assert-Lab ($action.consent.choice -eq $Consent) "$Label real consent clicked" }
+    }
+    $action.exitCode = $program.ExitCode
+    $action.receipts = @(Read-Receipt $temp)
+    return $action
+}
+function Probe-Mcp([string]$Executable, [int]$Number) {
+    $client = Start-LabProgram $Executable @() 'mcp' $lab
+    $script:clients.Add($client)
+    $request = @{jsonrpc='2.0'; id=$Number; method='initialize'; params=@{
+        protocolVersion='2025-11-25'; capabilities=@{}; clientInfo=@{name='F5 合成连接';version='1'}
+    }}
+    $client.StandardInput.WriteLine(($request | ConvertTo-Json -Depth 5 -Compress))
+    $client.StandardInput.Flush()
+    $pending = $client.StandardOutput.ReadLineAsync()
+    Assert-Lab ($pending.Wait(15000)) "MCP $Number replied to initialize"
+    $reply = $pending.Result | ConvertFrom-Json
+    Assert-Lab ($reply.id -eq $Number -and $null -ne $reply.result.protocolVersion -and !$client.HasExited) "MCP $Number remains connected"
+    return $client
+}
+function Assert-Payload {
+    foreach ($record in $payload.records) {
+        Assert-Lab ((Read-Hash (Join-Path $install ($record.name + '.exe'))) -eq $record.sha256) "installed payload identity $($record.name)"
+    }
+    Assert-Lab (!(Test-Path -LiteralPath (Join-Path $install '.in-line-install-preparation'))) 'maintenance preparation cleared'
+    Assert-Lab (!(Test-Path -LiteralPath (Join-Path $install '.in-line-install-transaction'))) 'transaction journal cleared'
+}
+function Copy-ProgramState {
+    @(Get-ChildItem -LiteralPath $install -File |
+        Where-Object { $_.Name -match '\.(exe|dll)$' } |
+        Sort-Object Name |
+        ForEach-Object { "$($_.Name) $(Read-Hash $_.FullName)" }) -join ';'
+}
+function Close-Mcp($Client) {
+    if (!$Client.HasExited) { $Client.StandardInput.Close() }
+    Assert-Lab ($Client.WaitForExit(15000)) 'synthetic client EOF completed normal MCP exit'
+}
+
+$clients = [Collections.Generic.List[object]]::new()
+[void][IO.Directory]::CreateDirectory($OutputDirectory)
+try {
+    Assert-Lab (![bool](Get-Process -Name 'in-line','in-line-mcp','in-line-cli' -ErrorAction SilentlyContinue)) 'fresh product process set'
+    foreach ($path in @((Split-Path -Parent $database), (Join-Path $env:USERPROFILE '.in-line'), $registry, 'HKCU:/Software/github/In Line')) {
+        Assert-Lab (!(Test-Path -LiteralPath $path)) 'fresh runner product state'
+    }
+    Assert-Lab ([Environment]::UserInteractive -and (Get-Process -Id $PID).SessionId -gt 0) 'interactive Windows desktop session'
+    $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($env:RUNNER_TEMP))
+    Assert-Lab ($drive.AvailableFreeSpace -ge 5GB) 'isolated runner disk budget'
+    [void][IO.Directory]::CreateDirectory($lab)
+    $exe = @(Get-ChildItem -LiteralPath $PackageDirectory -Recurse -Filter '*-setup.exe' -File)
+    $verification = Get-ChildItem -LiteralPath $PackageDirectory -Recurse -Filter 'installer-verification.json' -File
+    $payloadFile = Get-ChildItem -LiteralPath $PackageDirectory -Recurse -Filter 'installer-payload.json' -File
+    Assert-Lab ($exe.Count -eq 1 -and @($verification).Count -eq 1 -and @($payloadFile).Count -eq 1) 'unique candidate provenance files'
+    $verification = Get-Content -LiteralPath $verification.FullName -Raw | ConvertFrom-Json
+    $payload = Get-Content -LiteralPath $payloadFile.FullName -Raw | ConvertFrom-Json
+    $candidate = $exe[0].FullName
+    $result.packageSha256 = Read-Hash $candidate
+    Assert-Lab ($result.packageSha256 -eq $verification.Sha256 -and $verification.ExpectedCommit -eq $ProductCommit -and
+        $verification.PayloadMatched -and $payload.build.exactCommit -eq $ProductCommit -and !$payload.build.sourceDirty -and
+        $payload.records.Count -eq 3 -and $payload.build.databaseSchemaVersion -eq 16 -and $payload.build.mcpVersion -eq 1) 'exact product artifact and payload provenance'
+
+    $legacy = $Scenario -in @('v8','v15','v16')
+    $seed = if ($legacy) { Join-Path $PackageDirectory "baseline-$Scenario.exe" } else { $candidate }
+    $first = Run-Wizard $seed 'initial clean installation' silent
+    Assert-Lab ($first.exitCode -eq 0 -and (Test-Path -LiteralPath (Join-Path $install 'in-line.exe'))) 'clean NSIS installation succeeded'
+    if (!$legacy) { Assert-Payload }
+    $oldPrograms = Copy-ProgramState
+    $sidecar = Join-Path $install 'in-line-mcp.exe'
+    $targets = @()
+    if ($Scenario -in @('desktop','tray','uninstall')) {
+        $gui = Start-LabProgram (Join-Path $install 'in-line.exe') @() 'gui' $lab
+        Wait-Lab { Get-ProductWindow $gui.Id } 30 'actual GUI window did not open'
+        Wait-Lab { Test-Path -LiteralPath $database } 15 'isolated GUI database unavailable'
+        if ($Scenario -eq 'tray') {
+            $window = Get-ProductWindow $gui.Id
+            $window.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern).Close()
+            Wait-Lab { !$gui.HasExited -and !(Get-ProductWindow $gui.Id) } 10 'main window did not hide with process still resident'
+        }
+        $targets += $gui
+    }
+    if ($Scenario -eq 'single') { $targets += Probe-Mcp $sidecar 1 }
+    if ($Scenario -in @('multiple','desktop','uninstall')) {
+        $targets += @(1..3 | ForEach-Object { Probe-Mcp $sidecar $_ })
+    }
+    if ($legacy -and (Test-Path -LiteralPath $sidecar)) {
+        # Original binaries remain untouched. Use the client's ordinary stdin EOF.
+        $witness = Start-LabProgram $sidecar @() 'mcp' $lab
+        $clients.Add($witness)
+        Assert-Lab (!$witness.WaitForExit(1500)) 'legacy sidecar holds its original image'
+        $refusal = Run-Wizard $candidate 'legacy interactive upgrade with holder' install
+        Assert-Lab (!$witness.HasExited -and (Copy-ProgramState) -ceq $oldPrograms -and
+            'legacy_holder' -in $refusal.receipts.reason) 'legacy offer stops and preserves old program set'
+        Close-Mcp $witness
+    }
+    if ($Scenario -eq 'multiple') {
+        $other = Join-Path $lab 'other-install'
+        [void][IO.Directory]::CreateDirectory($other)
+        $otherExe = Join-Path $other 'in-line-mcp.exe'
+        Copy-Item -LiteralPath $sidecar -Destination $otherExe
+        $unrelated = Probe-Mcp $otherExe 44
+        $refusal = Run-Wizard $candidate 'silent upgrade with three MCP holders' silent
+        Assert-Lab ($refusal.exitCode -ne 0 -and 'interaction_required' -in $refusal.receipts.reason -and
+            @($targets | Where-Object HasExited).Count -eq 0 -and (Copy-ProgramState) -ceq $oldPrograms) 'silent occupied install stopped without changes'
+        $cancel = Run-Wizard $candidate 'interactive confirmation declined' install no
+        Assert-Lab ('cancelled' -in $cancel.receipts.reason -and @($targets | Where-Object HasExited).Count -eq 0 -and
+            (Copy-ProgramState) -ceq $oldPrograms) 'declining consent preserves programs and running targets'
+    }
+
+    if ($Scenario -eq 'uninstall') {
+        $removal = Run-Wizard (Join-Path $install 'uninstall.exe') 'running product uninstall' uninstall yes
+        Assert-Lab (!(Test-Path -LiteralPath (Join-Path $install 'in-line.exe')) -and
+            !(Test-Path -LiteralPath $registry) -and (Test-Path -LiteralPath $database)) 'native uninstall removed program and registration and kept synthetic database'
+    } else {
+        $upgrade = if ($legacy) {
+            Run-Wizard $candidate 'approved legacy transition after normal disconnect' silent
+        } else {
+            Run-Wizard $candidate 'running product interactive upgrade' install yes
+        }
+        Assert-Lab ($upgrade.exitCode -eq 0) 'candidate NSIS reported upgrade success'
+        Assert-Payload
+    }
+    Assert-Lab (@($targets | Where-Object { !$_.HasExited }).Count -eq 0) 'original target processes exited during installation or removal'
+    if ($unrelated) { Assert-Lab (!$unrelated.HasExited) 'same-name sidecar outside the install root remains connected' }
+    if ($Scenario -ne 'uninstall') {
+        $connected = Probe-Mcp $sidecar 91
+        Close-Mcp $connected
+        $cli = Start-LabProgram (Join-Path $install 'in-line-cli.exe') @('--version','--format','json') 'cli' $lab
+        Assert-Lab ($cli.WaitForExit(15000) -and $cli.ExitCode -eq 0) 'installed CLI starts after maintenance'
+    }
+} catch {
+    $result.failure = $_.Exception.Message
+    throw
+} finally {
+    foreach ($client in $clients) {
+        if (!$client.HasExited) { try { $client.StandardInput.Close() } catch [System.IO.IOException] {} }
+    }
+    $result | ConvertTo-Json -Depth 9 | Set-Content -LiteralPath (Join-Path $OutputDirectory 'result.json') -Encoding utf8
+}
