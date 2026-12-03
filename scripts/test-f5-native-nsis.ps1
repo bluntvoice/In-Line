@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('single','multiple','desktop','tray','uninstall','v8','v15','v16')][string]$Scenario,
+    [Parameter(Mandatory)][ValidateSet('single','multiple','desktop','tray','uninstall','foreign-user','v8','v15','v16')][string]$Scenario,
     [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{40}$')][string]$ProductCommit,
     [Parameter(Mandatory)][string]$PackageDirectory,
     [Parameter(Mandatory)][string]$OutputDirectory
@@ -278,19 +278,87 @@ function Run-Wizard([string]$Exe, [string]$Label, [string]$Mode, [string]$Consen
     $action.receipts = @(Read-Receipt $temp)
     return $action
 }
+function Initialize-Mcp($Client, [int]$Number) {
+    $request = @{jsonrpc='2.0';id=$Number;method='initialize';params=@{
+        protocolVersion='2025-11-25';capabilities=@{};clientInfo=@{name='F5 合成连接';version='1'}
+    }}
+    $Client.StandardInput.WriteLine(($request | ConvertTo-Json -Depth 5 -Compress))
+    $Client.StandardInput.Flush()
+    $pending = $Client.StandardOutput.ReadLineAsync()
+    Assert-Lab ($pending.Wait(15000)) "MCP $Number replied to initialize"
+    $reply = $pending.Result | ConvertFrom-Json
+    Assert-Lab ($reply.id -eq $Number -and $null -ne $reply.result.protocolVersion -and !$Client.HasExited) "MCP $Number remains connected"
+}
 function Probe-Mcp([string]$Executable, [int]$Number) {
     $client = Start-LabProgram $Executable @() 'mcp' $lab
     $script:clients.Add($client)
-    $request = @{jsonrpc='2.0'; id=$Number; method='initialize'; params=@{
-        protocolVersion='2025-11-25'; capabilities=@{}; clientInfo=@{name='F5 合成连接';version='1'}
-    }}
-    $client.StandardInput.WriteLine(($request | ConvertTo-Json -Depth 5 -Compress))
-    $client.StandardInput.Flush()
-    $pending = $client.StandardOutput.ReadLineAsync()
-    Assert-Lab ($pending.Wait(15000)) "MCP $Number replied to initialize"
-    $reply = $pending.Result | ConvertFrom-Json
-    Assert-Lab ($reply.id -eq $Number -and $null -ne $reply.result.protocolVersion -and !$client.HasExited) "MCP $Number remains connected"
+    Initialize-Mcp $client $Number
     return $client
+}
+function Verify-ForeignAccount([string]$Candidate, [string]$Sidecar, [string]$OriginalState) {
+    $name = 'f5_' + [guid]::NewGuid().ToString('N').Substring(0,16)
+    $secret = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(20)) + 'q7!'
+    $password = ConvertTo-SecureString -String $secret -AsPlainText -Force
+    $secret = $null
+    $programAcl = Get-Acl -LiteralPath $install
+    $account = $null
+    $outside = $null
+    try {
+        $account = New-LocalUser -Name $name -Password $password -AccountNeverExpires
+        $sameUser = $account.SID.Value -eq [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        Assert-Lab (!$sameUser) 'created a separate synthetic Windows account'
+        $profile = Join-Path $lab 'separate-profile'
+        $data = Join-Path $profile 'data'
+        [void][IO.Directory]::CreateDirectory($data)
+        $programRead = [Security.AccessControl.FileSystemAccessRule]::new($account.SID,'ReadAndExecute','ContainerInherit,ObjectInherit','None','Allow')
+        $readAcl = Get-Acl -LiteralPath $install
+        [void]$readAcl.AddAccessRule($programRead)
+        Set-Acl -LiteralPath $install -AclObject $readAcl
+        $profileWrite = [Security.AccessControl.FileSystemAccessRule]::new($account.SID,'Modify','ContainerInherit,ObjectInherit','None','Allow')
+        $profileAcl = Get-Acl -LiteralPath $profile
+        [void]$profileAcl.AddAccessRule($profileWrite)
+        Set-Acl -LiteralPath $profile -AclObject $profileAcl
+        $info = [Diagnostics.ProcessStartInfo]::new($Sidecar)
+        $info.UseShellExecute = $false
+        $info.CreateNoWindow = $true
+        $info.RedirectStandardInput = $true
+        $info.RedirectStandardOutput = $true
+        $info.RedirectStandardError = $true
+        $info.StandardInputEncoding = [Text.UTF8Encoding]::new($false)
+        $info.Domain = $env:COMPUTERNAME
+        $info.UserName = $name
+        $info.Password = $password
+        $info.LoadUserProfile = $true
+        $info.WorkingDirectory = $install
+        $info.Environment.Clear()
+        foreach ($key in @('SystemRoot','WINDIR','PATH','COMSPEC')) {
+            $info.Environment[$key] = [Environment]::GetEnvironmentVariable($key)
+        }
+        $info.Environment['TEMP'] = $data
+        $info.Environment['TMP'] = $data
+        $info.Environment['APPDATA'] = $data
+        $info.Environment['LOCALAPPDATA'] = $data
+        $info.Environment['USERPROFILE'] = $profile
+        $outside = [Diagnostics.Process]::Start($info)
+        $script:clients.Add($outside)
+        $processes.Add(@{tag='other-account-mcp'; pid=$outside.Id; image='in-line-mcp.exe'})
+        $processInfo = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$($outside.Id)"
+        $owner = Invoke-CimMethod -InputObject $processInfo -MethodName GetOwnerSid
+        Assert-Lab ($owner.ReturnValue -eq 0 -and $owner.Sid -eq $account.SID.Value) 'MCP image runs under the independent Windows SID'
+        Initialize-Mcp $outside 51
+        $refusal = Run-Wizard $Candidate 'running MCP under another Windows account' install
+        Assert-Lab ('holder_unverified' -in $refusal.receipts.reason -and !$outside.HasExited -and
+            (Copy-ProgramState) -ceq $OriginalState) 'other account retained its session and program group'
+        Close-Mcp $outside
+    } finally {
+        if ($outside -and !$outside.HasExited) {
+            try { $outside.StandardInput.Close() } catch [System.IO.IOException] {}
+            [void]$outside.WaitForExit(12000)
+        }
+        Set-Acl -LiteralPath $install -AclObject $programAcl
+        if ($account -and (!$outside -or $outside.HasExited)) { Remove-LocalUser -Name $name }
+        $password.Dispose()
+    }
 }
 function Assert-Payload {
     foreach ($record in $payload.records) {
@@ -348,6 +416,11 @@ try {
     if ($Scenario -eq 'v8') { Use-SyntheticDatabase 'seed-v8' 8 }
     $oldPrograms = Copy-ProgramState
     $sidecar = Join-Path $install 'in-line-mcp.exe'
+    if ($Scenario -eq 'foreign-user') {
+        Verify-ForeignAccount $candidate $sidecar $oldPrograms
+        Assert-Payload
+        return
+    }
     $targets = @()
     if ($Scenario -in @('desktop','tray','uninstall')) {
         $gui = Start-LabProgram (Join-Path $install 'in-line.exe') @() 'gui' $lab
