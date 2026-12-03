@@ -2,6 +2,7 @@ import { useEffect,useLayoutEffect,useMemo,useState } from "react";
 import { Archive,ArrowDown,ArrowUp,BarChart3,BookOpen,CalendarDays,ClockAlert,Copy,Inbox,Info,PauseCircle,Plus,RotateCcw,Search,Settings,Trash2,X } from "lucide-react";
 import { api } from "./api";
 import {listen} from "@tauri-apps/api/event";
+import {checkInstallerMaintenance} from "./lib/installer-maintenance";
 import {operationNotice} from "./lib/mcp-maintenance";
 import type { BootstrapData,LegalTask,MasterData,SubtaskCompletionState,TaskView } from "./types";
 import { commonContacts,commonDepartments,displayTicket,formatDateTime,formatDeadline,historyTimestamp,isDeferredStatus,isOverdue,sortDeferredQueue,taskDetailView,visibleQueueTasks } from "./lib/task-utils";
@@ -42,6 +43,7 @@ const newFilters=():TaskFilters=>({...EMPTY_TASK_FILTERS,deadlinePeriods:[]});
 const COLUMN_LAYOUT_KEY="in-line-task-column-layouts";
 
 export default function App(){
+  useEffect(checkInstallerMaintenance, []);
   const [data,setData]=useState<BootstrapData|null>(null);
   const [view,setView]=useState<PageView>("queue");
   const [query,setQuery]=useState("");

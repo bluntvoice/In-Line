@@ -2,6 +2,7 @@ fn main() {
     build_identity();
     let target = std::env::var("TARGET").expect("Cargo 应提供 TARGET");
     let extension = if target.contains("windows") {
+        build_maintenance_consent(&target);
         ".exe"
     } else {
         ""
@@ -18,6 +19,34 @@ fn main() {
         }
     }
     tauri_build::build();
+}
+
+fn build_maintenance_consent(target: &str) {
+    let source = "windows/maintenance-consent.rs";
+    println!("cargo:rerun-if-changed={source}");
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
+    let rustc = std::env::var_os("RUSTC").expect("Cargo RUSTC");
+    let mut compile = std::process::Command::new(rustc);
+    compile.args([
+        "--edition",
+        "2021",
+        "--target",
+        target,
+        "-C",
+        "opt-level=s",
+        "-C",
+        "strip=symbols",
+        source,
+    ]);
+    if target.ends_with("-msvc") {
+        compile.args(["-C", "link-arg=/Brepro", "-C", "link-arg=/DEBUG:NONE"]);
+    }
+    let status = compile
+        .arg("-o")
+        .arg(out.join("inline-maintenance-consent.exe"))
+        .status()
+        .expect("无法启动安装维护确认组件的编译");
+    assert!(status.success(), "安装维护确认组件构建失败");
 }
 
 fn build_identity() {

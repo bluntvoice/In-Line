@@ -323,6 +323,7 @@ async fn download(app: &AppHandle, root: &Path) -> Result<(), String> {
 
 #[tauri::command]
 pub fn download_recommended_font(app: AppHandle) -> Result<(), String> {
+    let operation = crate::install_maintenance::admit()?;
     let root = root(&app)?;
     let manager = app.state::<FontManager>();
     let revision_guard = manager
@@ -341,6 +342,7 @@ pub fn download_recommended_font(app: AppHandle) -> Result<(), String> {
     }
     publish(&app, FontProgress::new("downloading", 0, None));
     tauri::async_runtime::spawn(async move {
+        let _operation = operation;
         let result = async {
             download(&app, &root).await?;
             let db = app.state::<crate::database::Database>();

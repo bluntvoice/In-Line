@@ -339,10 +339,25 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> i32 {
     let json_output = parse::requests_json(&args);
     let id = crate::mcp::platform::random_secret().unwrap_or_else(|_| "cli-local-error".into());
     let parsed = parse::parse(args);
+    // Keep the command admitted until its original response has been written.
+    // Help/version do not open or dispatch any business operation.
+    let operation = match &parsed {
+        Ok(options) if !matches!(options.command, Command::Help | Command::Version) => {
+            crate::install_maintenance::PROCESS_ADMISSION
+                .enter()
+                .map(Some)
+        }
+        _ => Ok(None),
+    };
     let mut receipt_key = None;
-    let result = match &parsed {
-        Ok(options) => execute(options, id.clone(), &mut receipt_key).await,
-        Err(_) => Err(arguments_error()),
+    let result = match (&parsed, &operation) {
+        (Ok(options), Ok(_)) => execute(options, id.clone(), &mut receipt_key).await,
+        (Ok(_), Err(_)) => {
+            let mut error = McpError::new("host_unavailable");
+            error.message = crate::install_maintenance::MESSAGE.into();
+            Err(error)
+        }
+        (Err(_), _) => Err(arguments_error()),
     };
     let mut envelope = Envelope::result(id, result);
     if parsed.as_ref().is_ok_and(|o| o.text) {

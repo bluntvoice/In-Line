@@ -265,6 +265,9 @@ impl Jobs {
         db: &Database,
         callback: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<(), McpError> {
+        let operation = crate::install_maintenance::PROCESS_ADMISSION
+            .enter()
+            .map_err(|_| McpError::new("host_unavailable"))?;
         if let Some(callback) = callback {
             *self
                 .changed
@@ -315,13 +318,20 @@ impl Jobs {
             self.record_terminal(db, &id);
         }
         for id in resume {
-            self.spawn(db.clone(), id, true);
+            self.spawn(db.clone(), id, true, operation.clone());
         }
         Ok(())
     }
-    fn spawn(&self, db: Database, id: String, restarting: bool) {
+    fn spawn(
+        &self,
+        db: Database,
+        id: String,
+        restarting: bool,
+        operation: crate::install_maintenance::Operation,
+    ) {
         let this = self.clone();
         std::thread::spawn(move || {
+            let _operation = operation;
             if let Err(e) = this.run(&db, &id, restarting) {
                 if let Ok(mut s) = this.state.lock() {
                     if let Some(j) = s.jobs.get_mut(&id) {
@@ -354,6 +364,9 @@ impl Jobs {
             );
         }
         if args.action == "start" {
+            let operation = crate::install_maintenance::PROCESS_ADMISSION
+                .enter()
+                .map_err(|_| McpError::new("host_unavailable"))?;
             let kind = args
                 .kind
                 .as_deref()
@@ -437,7 +450,7 @@ impl Jobs {
             let output = json!({"job":view(&j),"waiterId":waiter,"reused":false});
             s.jobs.insert(id.clone(), j);
             drop(s);
-            self.spawn(db.clone(), id, false);
+            self.spawn(db.clone(), id, false, operation);
             self.notify();
             return Ok(output);
         }

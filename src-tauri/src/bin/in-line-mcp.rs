@@ -369,8 +369,43 @@ async fn main() {
         #[cfg(not(windows))]
         credentials: Credentials::from_env(),
     };
-    match service.serve(stdio()).await {
+    let (read, write) = stdio();
+    let transport = in_line_lib::install_maintenance::sidecar_transport(read, write);
+    #[cfg(windows)]
+    let approved = async {
+        while !in_line_lib::install_maintenance::await_cooperative_exit(|| async { true }).await {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    };
+    #[cfg(windows)]
+    tokio::pin!(approved);
+    let start = service.serve(transport);
+    #[cfg(windows)]
+    let start = tokio::select! {
+        result = start => result,
+        _ = &mut approved => std::process::exit(0),
+    };
+    #[cfg(not(windows))]
+    let start = start.await;
+    match start {
         Ok(server) => {
+            #[cfg(windows)]
+            {
+                let cancel = server.cancellation_token();
+                let service = server.waiting();
+                tokio::pin!(service);
+                tokio::select! {
+                    _ = &mut service => {},
+                    _ = &mut approved => {
+                        cancel.cancel();
+                        let _ = service.await;
+                        // Windows stdin can still have a blocking read owned by its
+                        // host. The service and all admitted replies are closed now.
+                        std::process::exit(0);
+                    }
+                }
+            }
+            #[cfg(not(windows))]
             let _ = server.waiting().await;
         }
         Err(_) => {

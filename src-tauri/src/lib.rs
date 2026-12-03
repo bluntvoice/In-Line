@@ -4,6 +4,8 @@ mod contact_association_ui;
 pub mod database;
 pub mod fonts;
 pub mod install_gate;
+#[doc(hidden)]
+pub mod install_maintenance;
 pub mod mcp;
 pub mod models;
 pub mod recommended_font;
@@ -141,6 +143,91 @@ fn emit_floating_visibility(app: &tauri::AppHandle) {
         }
     }
 }
+
+fn quit_when_idle(app: &tauri::AppHandle) {
+    let Ok(mut drain) = install_maintenance::PROCESS_ADMISSION.begin_drain() else {
+        return;
+    };
+    let app = app.clone();
+    let worker = std::thread::Builder::new()
+        .name("in-line-drain".into())
+        .spawn(move || {
+            if !matches!(
+                drain.wait_for_idle(std::time::Duration::from_secs(30)),
+                Ok(true)
+            ) {
+                eprintln!("In Line 仍有任务未结束，本次未退出");
+                return;
+            }
+            let exit_app = app.clone();
+            if let Err(error) = app.run_on_main_thread(move || {
+                if drain.commit_exit().is_ok() {
+                    exit_app.exit(0);
+                }
+            }) {
+                eprintln!("无法触发正常退出：{error}");
+            }
+        });
+    if let Err(error) = worker {
+        eprintln!("无法等待当前任务结束：{error}");
+    }
+}
+
+fn with_maintenance_gate(
+    handler: impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static,
+) -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
+    move |invoke| {
+        let Ok(_operation) = install_maintenance::admit() else {
+            invoke.resolver.reject(install_maintenance::MESSAGE);
+            return true;
+        };
+        handler(invoke)
+    }
+}
+
+#[cfg(windows)]
+async fn check_gui_maintenance(app: &tauri::AppHandle, nonce: &str) -> bool {
+    use tauri::Listener;
+
+    if app
+        .get_webview_window("quick-add")
+        .is_some_and(|window| !matches!(window.is_visible(), Ok(false)))
+    {
+        return false;
+    }
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let listener = app.once(
+        format!("installer-maintenance-ready-{nonce}"),
+        move |event| {
+            let _ = send.send(event.payload() == "true");
+        },
+    );
+    let accepted = app
+        .emit_to("main", "installer-maintenance-check", nonce)
+        .is_ok()
+        && matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), receive).await,
+            Ok(Ok(true))
+        );
+    app.unlisten(listener);
+    accepted
+}
+
+#[cfg(windows)]
+async fn exit_for_installer(app: tauri::AppHandle) {
+    loop {
+        let Ok(nonce) = mcp::platform::random_secret() else {
+            return;
+        };
+        if install_maintenance::await_cooperative_exit(|| check_gui_maintenance(&app, &nonce)).await
+        {
+            app.exit(0);
+            return;
+        }
+        let _ = app.emit_to("main", "installer-maintenance-release", &nonce);
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
 fn hide_quick_add(app: &tauri::AppHandle) -> Result<(), String> {
     let window = app
         .get_webview_window("quick-add")
@@ -200,6 +287,7 @@ fn show_floating(app: &tauri::AppHandle) {
     emit_floating_visibility(app);
 }
 fn show_quick_add(app: &tauri::AppHandle) -> Result<(), String> {
+    let _operation = install_maintenance::admit()?;
     let window = app
         .get_webview_window("quick-add")
         .ok_or("快捷新增窗口尚未创建")?;
@@ -778,18 +866,22 @@ async fn mcp_migrate_storage(
     confirmed: bool,
 ) -> Result<mcp::storage::MigrationReceipt, String> {
     mcp_local(&window)?;
+    let maintenance_operation = install_maintenance::admit()?;
     if app.try_state::<McpSecurity>().is_some() {
         return Err(mcp_error(mcp::contract::McpError::new(
             "storage_migration_conflict",
         )));
     }
+    let worker_operation = maintenance_operation.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
+        let _operation = worker_operation;
         mcp::storage::migrate(&expected_file_identity, confirmed)
     })
     .await
     .map_err(|_| "迁移检查异常，未确认完成，请保留现场".to_string())?
     .map_err(mcp_error)?;
     tauri::async_runtime::spawn(async move {
+        let _operation = maintenance_operation;
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         app.restart();
     });
@@ -802,6 +894,7 @@ async fn mcp_authorization_diagnostic(
     id: Option<String>,
 ) -> Result<mcp::authorization_diagnostic::Comparison, String> {
     mcp_local(&window)?;
+    let _operation = install_maintenance::admit()?;
     mcp::authorization_diagnostic::collect(&security, &mcp_executable()?, id.as_deref())
         .await
         .map_err(mcp_error)
@@ -1025,6 +1118,7 @@ async fn set_setting(
     key: String,
     value: String,
 ) -> Result<(), String> {
+    let _operation = install_maintenance::admit()?;
     let value = if key == "ui_font_family" {
         let root = recommended_font::root(&app)?;
         tauri::async_runtime::spawn_blocking(move || {
@@ -1618,11 +1712,14 @@ pub fn run() {
                     }
                     "floating" => show_floating(app),
                     "backup" => {
+                        let Ok(_operation) = install_maintenance::admit() else {
+                            return;
+                        };
                         if let Some(db) = app.try_state::<Database>() {
                             let _ = db.create_backup("manual");
                         }
                     }
-                    "quit" => app.exit(0),
+                    "quit" => quit_when_idle(app),
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
@@ -1643,6 +1740,8 @@ pub fn run() {
             if !background {
                 show_main(app.handle());
             }
+            #[cfg(windows)]
+            tauri::async_runtime::spawn(exit_for_installer(app.handle().clone()));
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -1668,7 +1767,7 @@ pub fn run() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(with_maintenance_gate(tauri::generate_handler![
             bootstrap,
             list_tasks,
             save_task,
@@ -1777,7 +1876,7 @@ pub fn run() {
             updater::get_update_progress,
             updater::show_update_progress,
             updater::hide_update_progress
-        ])
+        ]))
         .run(context)
         .expect("In Line 启动失败");
 }

@@ -212,6 +212,10 @@ pub async fn serve(
                     .map_err(|_| McpError::new("security_unavailable"))?
                     .revision;
                 let peer_security = security.clone();
+                // The blocking dispatch may outlive the connection deadline. Both
+                // the dispatcher and the response path must release their lease.
+                let maintenance = crate::install_maintenance::PROCESS_ADMISSION.enter();
+                let worker_maintenance = maintenance.clone();
                 let result = tokio::task::spawn_blocking(move || {
                     let _work_permit = _permit;
                     super::observation::with_request(context_id, || {
@@ -248,6 +252,8 @@ pub async fn serve(
                                 )?;
                             return Err(McpError::new("incompatible"));
                         }
+                        let _operation =
+                            worker_maintenance.map_err(|_| McpError::new("host_unavailable"))?;
                         dispatch(&request.credentials, &request.tool, request.args)
                     })
                 })

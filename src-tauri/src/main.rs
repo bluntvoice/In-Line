@@ -1,6 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
+    #[cfg(windows)]
+    if let Some(exit) = in_line_lib::install_maintenance::run_confirmation_if_requested() {
+        std::process::exit(exit);
+    }
     if in_line_lib::mcp::build_identity::print_if_requested("in-line") {
         return;
     }

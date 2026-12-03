@@ -423,12 +423,12 @@ async fn download_and_install(
             return Err("无法启动安装程序，请重新尝试".into());
         }
     }
-    app.exit(0);
     Ok(())
 }
 
 #[tauri::command]
 pub async fn check_for_update(app: AppHandle) -> Result<UpdateCheckResponse, String> {
+    let operation = crate::install_maintenance::admit()?;
     let current = app.state::<UpdateManager>().get();
     if current.active() {
         show_update_window(&app)?;
@@ -521,6 +521,9 @@ pub async fn check_for_update(app: AppHandle) -> Result<UpdateCheckResponse, Str
                 },
             );
             let _ = show_update_window(&background_app);
+        } else {
+            drop(operation);
+            crate::quit_when_idle(&background_app);
         }
     });
     Ok(UpdateCheckResponse {
