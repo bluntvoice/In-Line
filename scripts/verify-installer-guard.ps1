@@ -173,6 +173,7 @@ try {
     Assert ($r.Code -ne 0 -and $r.Reason -eq 'interaction_required') 'Silent installation did not require interactive consent'
     Assert (!$target.HasExited -and !$nonTarget.HasExited) 'Silent guard disturbed a process'
     Assert (!(Test-Path -LiteralPath (Join-Path $f.root '.in-line-install-preparation'))) 'Silent guard issued an approval marker'
+    Assert (!(Test-Path -LiteralPath (Join-Path $f.root '.in-line-install.lock'))) 'Refusal retained the ordinary installer lock'
     EqualSnapshot $before (Snapshot $f.root); EqualSnapshot $otherBefore (Snapshot $other.root)
     Pass 'silent installer with a verified live holder requires consent and changes no files'
     [IO.File]::WriteAllText($targetSignal,'exit'); Assert ($target.WaitForExit(5000)) 'Fixture did not exit'
