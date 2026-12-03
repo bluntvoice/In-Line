@@ -204,20 +204,33 @@ async fn check_gui_maintenance(app: &tauri::AppHandle, nonce: &str) -> bool {
 async fn check_maintenance_renderer(app: &tauri::AppHandle, label: &str, nonce: &str) -> bool {
     use tauri::Listener;
 
-    let (send, receive) = tokio::sync::oneshot::channel();
+    let (send, mut receive) = tokio::sync::oneshot::channel();
     let listener = app.once(
         format!("installer-maintenance-ready-{nonce}-{label}"),
         move |event| {
             let _ = send.send(event.payload() == "true");
         },
     );
-    let accepted = app
-        .emit_to(label, "installer-maintenance-check", nonce)
-        .is_ok()
-        && matches!(
-            tokio::time::timeout(std::time::Duration::from_secs(2), receive).await,
-            Ok(Ok(true))
-        );
+    // A newly created WebView can be visible before it has subscribed. Retry only
+    // an unanswered request. A renderer that reports a draft still refuses exit.
+    let reply = async {
+        let mut retry = tokio::time::interval(std::time::Duration::from_millis(250));
+        retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                answer = &mut receive => break matches!(answer, Ok(true)),
+                _ = retry.tick() => {
+                    if app.emit_to(label, "installer-maintenance-check", nonce).is_err() {
+                        break false;
+                    }
+                }
+            }
+        }
+    };
+    let accepted = tokio::time::timeout(std::time::Duration::from_secs(4), reply)
+        .await
+        .unwrap_or(false);
     app.unlisten(listener);
     accepted
 }

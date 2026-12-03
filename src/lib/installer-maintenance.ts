@@ -24,6 +24,10 @@ export function checkInstallerMaintenance(label: "main" | "floating"): () => voi
     subscribe(await events.listen<string>("installer-maintenance-check", event => {
       const nonce = event.payload;
       if (!active || !/^[a-f0-9]{64}$/.test(nonce)) return;
+      if (pending?.nonce === nonce) {
+        void events.emit(`installer-maintenance-ready-${nonce}-${label}`, true).catch(() => undefined);
+        return;
+      }
       const note = document.querySelector<HTMLInputElement>(".log-compose input");
       const canStop = !pending && !note?.value.trim() &&
         !document.querySelector('[role="dialog"], dialog[open], .modal-layer, .log-edit');

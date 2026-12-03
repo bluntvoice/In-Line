@@ -68,4 +68,21 @@ describe("installer maintenance renderer", () => {
     expect(body.inert).toBe(false);
     dispose();
   });
+
+  it("acknowledges a retried request without changing the frozen renderer or accepting a different nonce", async () => {
+    const dispose = await start("main");
+    check();
+    check();
+    const otherNonce = "b".repeat(64);
+    events.listeners.get("installer-maintenance-check")?.({ payload: otherNonce });
+    expect(events.emitted.mock.calls).toEqual([
+      [`installer-maintenance-ready-${nonce}-main`, true],
+      [`installer-maintenance-ready-${nonce}-main`, true],
+      [`installer-maintenance-ready-${otherNonce}-main`, false],
+    ]);
+    expect(body.inert).toBe(true);
+    events.listeners.get("installer-maintenance-release")?.({ payload: nonce });
+    expect(body.inert).toBe(false);
+    dispose();
+  });
 });
