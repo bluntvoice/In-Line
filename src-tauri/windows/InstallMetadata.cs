@@ -15,6 +15,8 @@ namespace InLine.Installer {
  public sealed class MetadataOptions {
   public string Version, Publisher, BundleId, Desktop, Programs, StartMenuFolder, Hive;
   public bool StartMenu, DesktopShortcut, RemoveShortcuts;
+  public bool MaintenanceProtocol, InteractiveMaintenance;
+  internal string LauncherSha256;
   public int EstimatedSize;
  }
  public sealed class RegistryValueState {
@@ -56,6 +58,13 @@ namespace InLine.Installer {
    return true;
   }
   static RegistryValueState Find(RegistryState state,string name) { return state.Values.Find(delegate(RegistryValueState v) { return SamePath(v.Name,name); }); }
+  internal static string VerifiedLauncherDigest(string root) {
+   var registered=Capture("CurrentUser",Arp);
+   var location=Find(registered,"InstallLocation");
+   var digest=Find(registered,"CooperativeLauncherSha256");
+   if(location==null||location.Text==null||!SamePath(location.Text.Trim('"'),root)||digest==null) return null;
+   return digest.Text;
+  }
   static RegistryKey Base(string hive) {
    Need(hive=="CurrentUser"||hive=="LocalMachine","unsupported registry scope.");
    return RegistryKey.OpenBaseKey(hive=="CurrentUser"?RegistryHive.CurrentUser:RegistryHive.LocalMachine,RegistryView.Registry64);
@@ -178,6 +187,7 @@ namespace InLine.Installer {
     after.Existed=true;
     Put(after,"MainBinaryName","in-line.exe"); Put(after,"DisplayName","In Line"); Put(after,"DisplayIcon","\""+Path.Combine(root,"in-line.exe")+"\"");
     Put(after,"DisplayVersion",options.Version); Put(after,"Publisher",options.Publisher); Put(after,"InstallLocation","\""+root+"\""); Put(after,"UninstallString","\""+Path.Combine(root,"uninstall.exe")+"\"");
+    if(options.MaintenanceProtocol) Put(after,"CooperativeLauncherSha256",options.LauncherSha256);
     PutNumber(after,"NoModify",1); PutNumber(after,"NoRepair",1); PutNumber(after,"EstimatedSize",options.EstimatedSize);
    } else { after=new RegistryState { Path=Arp }; }
    State.Registry.Add(new RegistryChange { Before=before,After=after });

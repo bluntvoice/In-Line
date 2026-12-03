@@ -15,10 +15,25 @@ namespace InLine.Installer {
  public sealed class Entry { public string Name; public bool Existed; public string Before; public string After; public string Acl; public long Created, Accessed, Written; }
  public sealed class Journal { public List<Entry> Files = new List<Entry>(); public MetadataState Metadata; }
  public sealed class Holder { public int Pid; public long Created; public string Path; public string User; public bool IdentityConfirmed; }
- public sealed class Result { public int Code; public string Message; public bool RolledBack; public List<Holder> Holders = new List<Holder>(); }
+ public sealed class Result { public int Code; public string Message; public string Reason; public bool RolledBack; public List<Holder> Holders = new List<Holder>(); }
  public static class Guard {
   public static readonly string[] Names = {"in-line.exe", "in-line-mcp.exe", "in-line-cli.exe", "WebView2Loader.dll", "uninstall.exe"};
   const string Transaction = ".in-line-install-transaction";
+  const string Preparation = ".in-line-install-preparation";
+  sealed class PreparationFailure : IOException {
+   public readonly string Reason;
+   public PreparationFailure(string reason,string detail) : base(detail) { Reason=reason; }
+  }
+  sealed class ExclusiveAccessFailure : IOException {
+   public readonly int Win32Error;
+   public ExclusiveAccessFailure(int code,string name) : base("Cannot exclusively open target file (Windows error "+code+"): "+name) { Win32Error=code; }
+  }
+  sealed class Target : IDisposable {
+   public readonly Holder Info;
+   public readonly IntPtr ProcessHandle;
+   public Target(Holder info,IntPtr handle) { Info=info; ProcessHandle=handle; }
+   public void Dispose() { CloseHandle(ProcessHandle); }
+  }
   [StructLayout(LayoutKind.Sequential)] struct FileTime { public uint Low, High; public long Value { get { return ((long)High << 32) | Low; } } }
   [StructLayout(LayoutKind.Sequential)] struct FileInfo { public uint Attributes; public FileTime Creation, Access, Write; public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow; }
   [StructLayout(LayoutKind.Sequential)] struct UniqueProcess { public uint Pid; public FileTime Start; }
@@ -38,12 +53,25 @@ namespace InLine.Installer {
   [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool QueryFullProcessImageName(IntPtr h, int flags, StringBuilder b, ref int n);
   [DllImport("advapi32.dll", SetLastError=true)] static extern bool OpenProcessToken(IntPtr h, uint access, out IntPtr token);
   [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+  [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr h,uint milliseconds);
+  [DllImport("kernel32.dll")] static extern bool ProcessIdToSessionId(uint pid,out uint session);
   [DllImport("rstrtmgr.dll", CharSet=CharSet.Unicode)] static extern int RmStartSession(out uint session, int flags, StringBuilder key);
   [DllImport("rstrtmgr.dll", CharSet=CharSet.Unicode)] static extern int RmRegisterResources(uint session, uint count, string[] paths, uint apps, IntPtr app, uint services, IntPtr service);
   [DllImport("rstrtmgr.dll")] static extern int RmGetList(uint session, out uint needed, ref uint count, [In,Out] ProcessInfo[] list, ref uint reason);
   [DllImport("rstrtmgr.dll")] static extern int RmEndSession(uint session);
 
   internal static void Require(bool condition, string message) { if (!condition) throw new IOException(message); }
+  public static string SaveDiagnostic(string json) {
+   string root=Path.GetTempPath(); CheckPath(root);
+   string name="In-Line-install-"+Guid.NewGuid().ToString("N")+".json";
+   var acl=new FileSecurity(); acl.SetAccessRuleProtection(true,false);
+   using(var identity=WindowsIdentity.GetCurrent())
+    acl.AddAccessRule(new FileSystemAccessRule(identity.User,FileSystemRights.FullControl,AccessControlType.Allow));
+   using(var file=new FileStream(Path.Combine(root,name),FileMode.CreateNew,FileSystemRights.Write,FileShare.Read,4096,FileOptions.None,acl)) {
+    var bytes=Encoding.UTF8.GetBytes(json); file.Write(bytes,0,bytes.Length); file.Flush(true);
+   }
+   return name;
+  }
   internal static string Hash(Stream s) { s.Position=0; using(var hash=SHA256.Create()) return BitConverter.ToString(hash.ComputeHash(s)).Replace("-", ""); }
   static string HashFile(string p) { using(var s=File.OpenRead(p)) return Hash(s); }
   internal static void CheckPath(string path) {
@@ -62,7 +90,7 @@ namespace InLine.Installer {
   internal static FileStream Open(string p, bool create) {
    CheckPath(p);
    var h=CreateFile(p, create?0xC0070000u:0xC0010000u, 0, IntPtr.Zero, create?1u:3u, 0x80, IntPtr.Zero); // READ|WRITE|DELETE; WRITE_DAC only for newly created recovery files
-   if(h.IsInvalid) { int code=Marshal.GetLastWin32Error(); h.Dispose(); throw new IOException("Cannot exclusively open target file (Windows error "+code+"): "+Path.GetFileName(p)); }
+   if(h.IsInvalid) { int code=Marshal.GetLastWin32Error(); h.Dispose(); throw new ExclusiveAccessFailure(code,Path.GetFileName(p)); }
    try {
     FileInfo i; Require(GetFileInformationByHandle(h,out i) && i.Links==1, "Unverifiable or hard-linked target file.");
     var name=new StringBuilder(32768); uint size=GetFinalPathNameByHandle(h,name,32768,0);
@@ -157,6 +185,114 @@ namespace InLine.Installer {
    finally { RmEndSession(session); }
    return holders;
   }
+  static Target PinTarget(Holder holder,string root,string user,uint session) {
+   string name=holder.Path==null?null:Path.GetFileName(holder.Path);
+   bool validName=String.Equals(name,"in-line.exe",StringComparison.OrdinalIgnoreCase)||
+       String.Equals(name,"in-line-mcp.exe",StringComparison.OrdinalIgnoreCase)||
+       String.Equals(name,"in-line-cli.exe",StringComparison.OrdinalIgnoreCase);
+   if(!holder.IdentityConfirmed||holder.User!=user||!validName||
+      !String.Equals(Path.GetDirectoryName(holder.Path),root,StringComparison.OrdinalIgnoreCase))
+    throw new PreparationFailure("holder_unverified","At least one file holder is foreign or could not be verified.");
+   uint pid=(uint)holder.Pid,actualSession;
+   var h=OpenProcess(0x101000,false,pid); // query-limited and SYNCHRONIZE only
+   if(h==IntPtr.Zero) throw new PreparationFailure("holder_unverified","Target process could not be pinned.");
+   try {
+    FileTime c,e,k,u; var image=new StringBuilder(32768); int length=image.Capacity; IntPtr token;
+    if(!GetProcessTimes(h,out c,out e,out k,out u)||c.Value!=holder.Created||
+       !QueryFullProcessImageName(h,0,image,ref length)||!String.Equals(image.ToString(),holder.Path,StringComparison.OrdinalIgnoreCase)||
+       !ProcessIdToSessionId(pid,out actualSession)||actualSession!=session||!OpenProcessToken(h,8,out token))
+     throw new PreparationFailure("holder_unverified","The pinned target process identity changed.");
+    try {
+     using(var identity=new WindowsIdentity(token)) if(identity.User.Value!=user)
+      throw new PreparationFailure("holder_unverified","The pinned target belongs to a different account.");
+    } finally { CloseHandle(token); }
+    CheckPath(holder.Path);
+    using(var file=CreateFile(holder.Path,0x80,7,IntPtr.Zero,3,0x80,IntPtr.Zero)) {
+     FileInfo info; var final=new StringBuilder(32768);
+     uint size=file.IsInvalid?0:GetFinalPathNameByHandle(file,final,(uint)final.Capacity,0);
+     if(size==0||size>=final.Capacity||!GetFileInformationByHandle(file,out info)||info.Links!=1||
+        !String.Equals(final.ToString().Replace(@"\\?\", ""),Path.Combine(root,name),StringComparison.OrdinalIgnoreCase))
+      throw new PreparationFailure("holder_unverified","Target image file identity differs from the managed installation.");
+    }
+    var target=new Target(holder,h); h=IntPtr.Zero; return target;
+   } finally { if(h!=IntPtr.Zero) CloseHandle(h); }
+  }
+
+  static void PrepareCooperativeExit(string root,string operation,MetadataOptions options) {
+   var holders=Inspect(root);
+   if(holders.Count==0) return;
+   var targets=new List<Target>();
+   try {
+    string user; using(var self=WindowsIdentity.GetCurrent()) user=self.User.Value;
+    uint session;
+    if(!ProcessIdToSessionId((uint)Process.GetCurrentProcess().Id,out session))
+     throw new PreparationFailure("holder_unverified","The current session could not be verified.");
+    foreach(var holder in holders) targets.Add(PinTarget(holder,root,user,session));
+    if(!options.InteractiveMaintenance)
+     throw new PreparationFailure("interaction_required","Interactive consent is required before automatic exit.");
+    string expected=MetadataTransaction.VerifiedLauncherDigest(root);
+    if(String.IsNullOrEmpty(expected))
+     throw new PreparationFailure("legacy_holder","This installed version has no verified maintenance launcher.");
+    string launcher=Path.Combine(root,"in-line.exe"); CheckPath(launcher);
+    using(var launcherFile=new FileStream(launcher,FileMode.Open,FileAccess.Read,FileShare.Read)) {
+     if(Hash(launcherFile)!=expected)
+      throw new PreparationFailure("holder_unverified","Installed launcher no longer matches verified installation metadata.");
+     var participants=new List<string>();
+     foreach(var target in targets) {
+      if(String.Equals(Path.GetFileName(target.Info.Path),"in-line-cli.exe",StringComparison.OrdinalIgnoreCase)) continue;
+      participants.Add(target.Info.Pid.ToString(System.Globalization.CultureInfo.InvariantCulture)+":"+
+       target.Info.Created.ToString(System.Globalization.CultureInfo.InvariantCulture));
+     }
+     if(participants.Count>0) ConfirmAndNotify(root,operation,launcher,participants,targets);
+     else WaitForTargets(targets);
+    }
+   } finally { foreach(var target in targets) target.Dispose(); }
+  }
+
+  static bool HasExclusiveSharingConflict(string root,Journal journal) {
+   foreach(var entry in journal.Files) {
+    if(!entry.Existed) continue;
+    try { using(Open(Path.Combine(root,entry.Name),false)) {} }
+    catch(ExclusiveAccessFailure blocked) {
+     if(blocked.Win32Error==32||blocked.Win32Error==33) return true;
+     throw;
+    }
+   }
+   return false;
+  }
+
+  static void WaitForTargets(List<Target> targets) {
+   var wait=Stopwatch.StartNew();
+   foreach(var target in targets) {
+    uint remaining=(uint)Math.Max(0,35000-wait.ElapsedMilliseconds);
+    if(WaitForSingleObject(target.ProcessHandle,remaining)!=0)
+     throw new PreparationFailure("drain_pending","A verified process has not finished its active work or exited.");
+   }
+  }
+
+  static void ConfirmAndNotify(string root,string operation,string launcher,List<string> participants,List<Target> targets) {
+   string marker=Path.Combine(root,Preparation); CheckPath(marker);
+   var bytes=new byte[32]; using(var rng=RandomNumberGenerator.Create()) rng.GetBytes(bytes);
+   var value=Encoding.ASCII.GetBytes(BitConverter.ToString(bytes).Replace("-",""));
+   using(var handle=CreateFile(marker,0x40010000u,1,IntPtr.Zero,1,0x80,IntPtr.Zero)) {
+    if(handle.IsInvalid) throw new PreparationFailure("confirmation_unavailable","Cannot create a fresh maintenance preparation file.");
+    using(var proof=new FileStream(handle,FileAccess.Write)) {
+     try {
+      proof.Write(value,0,value.Length); proof.Flush(true);
+      var start=new ProcessStartInfo(launcher,"--install-maintenance-confirm "+operation+" "+String.Join(" ",participants));
+      start.UseShellExecute=false; start.WorkingDirectory=root;
+      using(var confirmation=Process.Start(start)) {
+       if(confirmation==null) throw new PreparationFailure("confirmation_unavailable","Confirmation component did not start.");
+       confirmation.WaitForExit();
+       if(confirmation.ExitCode==2) throw new PreparationFailure("cancelled","User cancelled maintenance preparation.");
+       if(confirmation.ExitCode!=0) throw new PreparationFailure("confirmation_unavailable","A trusted target did not accept the shutdown request.");
+      }
+      // Leave the same proof available until all admitted work and processes exit.
+      WaitForTargets(targets);
+     } finally { DeleteOnClose(proof,true); }
+    }
+   }
+  }
   // failAfter is used by isolated fault-injection tests only; the packaged wrapper always passes -1.
   public static Result OptionalDesktop(string directory, MetadataOptions options) {
    var result=new Result(); MetadataTransaction metadata=null;
@@ -206,6 +342,10 @@ namespace InLine.Installer {
       if(operation=="install") { CheckPath(source); Require(File.Exists(source),"Incomplete installation payload: "+name); }
       journal.Files.Add(new Entry { Name=name, Existed=File.Exists(Path.Combine(root,name)), After=operation=="install"?HashFile(source):null });
      }
+     if(options!=null&&options.MaintenanceProtocol) {
+      if(operation=="install") options.LauncherSha256=journal.Files[0].After;
+      if(HasExclusiveSharingConflict(root,journal)) PrepareCooperativeExit(root,operation,options);
+     }
     }
     // Acquire every target before changing any existing byte. A holder appearing
     // after inspection is blocked by the OS sharing mode, not a PID/name guess.
@@ -254,6 +394,10 @@ namespace InLine.Installer {
     success=true; result.Message="Verified complete "+operation+" file group."; return result;
    } catch(Exception error) {
     result.Code=1; result.Message=error.Message+" Installation stopped; no process was terminated.";
+    var refusal=error as PreparationFailure;
+    var openFailure=error as ExclusiveAccessFailure;
+    result.Reason=refusal!=null?refusal.Reason:((operation=="finalize"||operation=="rollback"||Directory.Exists(folder))?"transaction":
+     (error is UnauthorizedAccessException||(openFailure!=null&&openFailure.Win32Error==5)?"permission":"file_preflight"));
     if(operation=="rollback"&&mutated) { result.Code=2; result.Message+=" Recovery incomplete; retain backups and do not launch this installation."; }
     if(mutated&&prepared) {
      try {

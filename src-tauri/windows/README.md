@@ -17,9 +17,9 @@ P2-C changes are limited to the installation lifecycle:
 - Acquire every target with read/write/delete access and **no sharing** before
   changing bytes. File identity, non-reparse paths and single hard-link count
   are checked. A directory handle prevents replacing the selected root.
-- Any file holder or access uncertainty blocks the operation. Restart Manager
-  is used only to report exact registered-file holders, PID, creation time,
-  executable path and user SID. There is no shutdown or process-termination API.
+- P2-C stopped when the file group was unavailable. Restart Manager is used for
+  read-only holder discovery, including PID, creation time, executable path and
+  user SID. Forced termination remains prohibited.
 - Save and verify rollback bytes, then flush and verify the whole new group.
   Keep the transaction directory until NSIS completes. Failure restores the old
   group under the same locks; uninstall marks the whole group for deletion only
@@ -70,6 +70,28 @@ explicit rollback operation only when ownership and expected bytes are confirmed
 synthetic data and console fixture processes that exit via private signal files.
 It never invokes the native installer or touches an installed application.
 
+## F5 interactive preparation
+
+Installation and removal first acquire the existing installer lock. A real
+sharing conflict can start a preparation attempt for an installation whose
+launcher digest was recorded in its earlier verified file transaction. The
+guard pins same-user, same-session targets by process handle, start time and
+image identity. The installed launcher opens its bundled confirmation program.
+The user confirms the operation in that program, then the targets drain admitted
+work and exit cooperatively. Running CLI commands may finish normally. The guard
+waits on the original process handles, then acquires all five exclusive file
+handles before changing any file. A foreign or unverifiable holder stops the
+operation. Silent and passive setup stop when interactive consent is required.
+
+For an older installed version, exit through the tray and close its specific MCP
+connections from their owning clients before retrying. Preserve the original
+client configuration, authorization, data and paired migration backups. Use
+normal client reconnect after maintenance. Cleanup of an abandoned preparation
+never authorizes removing a pending recovery journal.
+
+The wizard reports a short reason and verified process names/PIDs where known.
+Structured failure details are stored in a current-user-only temporary log.
+
 ## Known compatibility limit: prolonged helper waits
 
 The installer may continue waiting if its safety helper hangs. There is no fixed
@@ -83,4 +105,5 @@ exits it no longer holds its former handles, although another process may still
 hold files. Retained recovery data alone is neither an active lock nor proof of
 completion. This limitation has no automatic release waiver. See the concise
 [Chinese user guidance and current gates](../../docs/MCP_PHASE2C_R2_B_CLOSEOUT.md).
-No timeout, cooperative cancellation, Job Object or new launcher is implemented.
+F5's preparation wait applies before file replacement. It does not change the
+historical transaction-helper hang behavior or reclassify that test.

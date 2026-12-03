@@ -15,6 +15,8 @@ assert.deepEqual(config.bundle.externalBin,['binaries/in-line-mcp','binaries/in-
 const template=read('src-tauri/windows/installer.nsi'),hooks=read('src-tauri/windows/installer-hooks.nsh'),guard=read('src-tauri/windows/InstallGuard.cs')+read('src-tauri/windows/InstallMetadata.cs');
 assert(!/insertmacro CheckIfAppIsRunning|ExecWait '\$R1'|RmDir \/r|Delete "\$INSTDIR\\\$OldMainBinaryName"/.test(template));
 assert(!/taskkill|KillProcess|Stop-Process|RmShutdown|TerminateProcess/.test(hooks+guard));
+assert(!/TerminateProcess|PROCESS_TERMINATE|PROCESS_ALL_ACCESS/.test(read('src-tauri/windows/maintenance-consent.rs')+read('src-tauri/src/install_maintenance/windows.rs')));
+assert(hooks.includes('InteractiveMaintenance')&&hooks.includes('PassiveMode != 1'));
 for(const marker of ['InLineRequireGuard "install"','Function .onInstFailed','Function un.onUninstFailed','MUI_CUSTOMFUNCTION_ABORT','MUI_CUSTOMFUNCTION_UNABORT'])assert(template.includes(marker),`Missing ${marker}`);
 assert(hooks.includes('InLineRequireGuard "uninstall"'));
 assert(!template.includes('WriteUninstaller "$INSTDIR\\uninstall.exe"'));

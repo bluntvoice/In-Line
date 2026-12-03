@@ -13,7 +13,8 @@ param(
     [int]$CreateStartMenu = 0,
     [int]$CreateDesktop = 0,
     [int]$RemoveShortcuts = 1,
-    [int]$EstimatedSize = 0
+    [int]$EstimatedSize = 0,
+    [ValidateSet(0,1)][int]$InteractiveMaintenance = 0
 )
 $ErrorActionPreference = 'Stop'
 try {
@@ -23,6 +24,8 @@ try {
     if (!$StartMenuFolder.StartsWith('.')) { throw 'Invalid start menu folder transport' }
     $options.Desktop=$DesktopDirectory; $options.Programs=$ProgramsDirectory; $options.StartMenuFolder=$StartMenuFolder.Substring(1); $options.Hive=$RegistryHive
     $options.StartMenu=($CreateStartMenu -eq 1); $options.DesktopShortcut=($CreateDesktop -eq 1); $options.RemoveShortcuts=($RemoveShortcuts -eq 1); $options.EstimatedSize=$EstimatedSize
+    $options.MaintenanceProtocol=$true
+    $options.InteractiveMaintenance=($InteractiveMaintenance -eq 1)
     if ($Operation -eq 'install') {
         # Match the original NSIS EstimatedSize: packaged payload plus the
         # generated uninstaller, in whole KiB. Read only the private staged file.
@@ -34,9 +37,32 @@ try {
     } else {
         $result = [InLine.Installer.Guard]::Run($InstallDirectory, $PayloadDirectory, $Operation, -1, $options)
     }
-    $result | ConvertTo-Json -Depth 6 -Compress | Write-Output
+    if ($result.Code -eq 0) {
+        Write-Output '00'
+    } else {
+        $reason = switch ($result.Reason) {
+            'legacy_holder' { '10' }
+            'interaction_required' { '11' }
+            'holder_unverified' { '12' }
+            'confirmation_unavailable' { '13' }
+            'cancelled' { '14' }
+            'drain_pending' { '15' }
+            'permission' { '16' }
+            'transaction' { '17' }
+            default { '19' }
+        }
+        if ($result.Code -eq 2) { $reason = '18' }
+        $summary = @($result.Holders | Where-Object { $_.IdentityConfirmed -and $_.Path -and $_.Pid -gt 0 } |
+            Select-Object -First 4 | ForEach-Object { '{0} (PID {1})' -f [IO.Path]::GetFileName($_.Path), $_.Pid })
+        try {
+            $summary += [InLine.Installer.Guard]::SaveDiagnostic(($result | ConvertTo-Json -Depth 6 -Compress))
+        } catch {
+            $summary += 'Diagnostic unavailable'
+        }
+        Write-Output ($reason + ' ' + ($summary -join '; '))
+    }
     exit $result.Code
 } catch {
-    Write-Output 'Installer safety check unavailable. No process was terminated; installation stopped.'
+    Write-Output '20 Installer safety check unavailable'
     exit 3
 }

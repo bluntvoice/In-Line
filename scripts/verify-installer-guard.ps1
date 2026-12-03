@@ -166,6 +166,15 @@ try {
     EqualSnapshot $before (Snapshot $f.root); EqualSnapshot $otherBefore (Snapshot $other.root)
     Assert (!$target.HasExited -and !$nonTarget.HasExited) 'Uninstall stopped a process'
     Pass 'uninstall also stops before removing files while a target is running'
+    $silentMaintenance=[InLine.Installer.MetadataOptions]::new()
+    $silentMaintenance.MaintenanceProtocol=$true
+    $silentMaintenance.InteractiveMaintenance=$false
+    $r=[InLine.Installer.Guard]::Run($f.root,$f.payload,'install',-1,$silentMaintenance)
+    Assert ($r.Code -ne 0 -and $r.Reason -eq 'interaction_required') 'Silent installation did not require interactive consent'
+    Assert (!$target.HasExited -and !$nonTarget.HasExited) 'Silent guard disturbed a process'
+    Assert (!(Test-Path -LiteralPath (Join-Path $f.root '.in-line-install-preparation'))) 'Silent guard issued an approval marker'
+    EqualSnapshot $before (Snapshot $f.root); EqualSnapshot $otherBefore (Snapshot $other.root)
+    Pass 'silent installer with a verified live holder requires consent and changes no files'
     [IO.File]::WriteAllText($targetSignal,'exit'); Assert ($target.WaitForExit(5000)) 'Fixture did not exit'
     $r=[InLine.Installer.Guard]::Run($f.root,$f.payload,'install',-1); Assert ($r.Code -eq 0) $r.Message
     Assert (!$nonTarget.HasExited) 'Exited PID was used to affect unrelated process'
@@ -176,6 +185,18 @@ try {
     Assert ($target.WaitForExit(5000) -and $nonTarget.WaitForExit(5000)) 'Fixture cleanup failed'
     $target.Dispose(); $nonTarget.Dispose()
 }
+
+$oldTemp=$env:TEMP
+$oldTmp=$env:TMP
+try {
+    $env:TEMP=$testRoot; $env:TMP=$testRoot
+    $diagName=[InLine.Installer.Guard]::SaveDiagnostic('{"reason":"holder_unverified"}')
+    $diag=Join-Path $testRoot $diagName
+    $acl=Get-Acl -LiteralPath $diag
+    Assert ($acl.AreAccessRulesProtected -and @($acl.Access).Count -eq 1) 'Installer diagnostics inherited another access grant'
+    Assert ((Get-Content -LiteralPath $diag -Raw | ConvertFrom-Json).reason -eq 'holder_unverified') 'Diagnostic denied correct readback'
+    Pass 'raw installer diagnostics are written with a protected current-user ACL'
+} finally { $env:TEMP=$oldTemp; $env:TMP=$oldTmp }
 $report=@{passed=$true;cases=$results.Count;checks=@($results);root=$testRoot;formalEnvironmentTouched=$false;processTerminationUsed=$false;differentUserProcessTerminationTested=$false;differentUserProtection='No process-termination API exists; actual second-user session remains untested';nativeInstallerExecuted=$false}
 $report | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $testRoot 'results.json') -Encoding UTF8
 Write-Output ('PASS: ' + $results.Count + ' isolated installer guard cases; no process termination or native installation.')
