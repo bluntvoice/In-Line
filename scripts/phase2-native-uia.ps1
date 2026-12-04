@@ -101,7 +101,7 @@ function Confirm-Notice([bool]$expected,[string]$label) {
     }
 }
 function Select-Task([string]$name, [string]$expected) {
-    Click-InstalledGui $gui.Id ('^'+[regex]::Escape($name)+'$') 'Text'
+    Click-InstalledGui $gui.Id ('^'+[regex]::Escape($name)+'$') 'DataItem'
     Wait-Lab { (Get-Names -All) -contains $expected } 12 "history did not render expected text for $name"
 }
 function Scroll-Detail {
@@ -114,6 +114,79 @@ function Scroll-Detail {
 function Invoke-Fixture([string]$action) {
     $raw = node "$PSScriptRoot/phase2-native-history.mjs" $action
     return ($raw | ConvertFrom-Json -Depth 40 -AsHashtable)
+}
+function Set-GuiText([string]$name, [string]$text, [switch]$Choose) {
+    $root = Get-ProductWindow $gui.Id
+    $field = $root.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition) |
+        Where-Object { $_.Current.IsEnabled -and $_.Current.Name -match $name -and
+            $_.Current.ControlType.ProgrammaticName -in @('ControlType.Edit','ControlType.ComboBox') } |
+        Select-Object -First 1
+    Assert-Lab ($null -ne $field) "found installed GUI field $name"
+    Focus-VerifiedProduct $gui.Id
+    $field.SetFocus()
+    [Windows.Forms.Clipboard]::SetText($text)
+    try {
+        [Windows.Forms.SendKeys]::SendWait('^a')
+        [Windows.Forms.SendKeys]::SendWait('^v')
+        Start-Sleep -Milliseconds 350
+        if ($Choose) { [Windows.Forms.SendKeys]::SendWait('{ENTER}'); Start-Sleep -Milliseconds 250 }
+    } finally {
+        [Windows.Forms.Clipboard]::Clear()
+    }
+}
+function Test-CurrentRounds {
+    $inputNote = '补正材料已核实，拟提交复核'
+    $revised = '补正材料已核实，复核通过'
+    Scroll-Detail
+    Set-GuiText '补充一条普通处理备注' $inputNote
+    Click-InstalledGui $gui.Id '^添加$'
+    Wait-Lab { (Get-Names -All) -contains $inputNote } 10 'actual GUI note was not saved'
+    $first = (Invoke-Fixture 'snapshot').rows | Where-Object content -ceq $inputNote | Select-Object -First 1
+    Assert-Lab ($first -and !$first.operation_id) 'ordinary GUI note persisted as an independent row'
+    $edit = Get-WebControl $gui.Id '^编辑$' 'Button'
+    $walker = [Windows.Automation.TreeWalker]::ControlViewWalker
+    $textElement = Get-WebControl $gui.Id ('^'+[regex]::Escape($inputNote)+'$') 'Text'
+    $current = $textElement
+    for ($level=0; $level -lt 4 -and $current; $level++) {
+        $button = $current.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition) |
+            Where-Object { $_.Current.Name -ceq '编辑' -and $_.Current.ControlType.ProgrammaticName -ceq 'ControlType.Button' } |
+            Select-Object -First 1
+        if ($button) { $edit=$button; break }
+        $current=$walker.GetParent($current)
+    }
+    Invoke-LabControl $edit
+    Set-GuiText '^$|处理备注' $revised
+    Click-InstalledGui $gui.Id '^保存$'
+    Wait-Lab { (Get-Names -All) -contains $revised } 10 'actual GUI note edit was not saved'
+    $edited = (Invoke-Fixture 'snapshot').rows | Where-Object id -eq $first.id | Select-Object -First 1
+    Assert-Lab ($edited.content -ceq $revised -and $edited.created_at -ceq $first.created_at -and !$edited.operation_id) 'GUI note edit retained note identity and time'
+    Click-InstalledGui $gui.Id '^本轮已处理$'
+    Click-InstalledGui $gui.Id '^加入今日队列$'
+    Click-InstalledGui $gui.Id '^确认加入$'
+    Click-InstalledGui $gui.Id '^本轮已处理$'
+    Click-InstalledGui $gui.Id '^暂缓事项'
+    Select-Task $title $revised
+    $newState=Invoke-Fixture 'snapshot'
+    $newWork=@($newState.rows | Where-Object { $_.log_type -ceq 'work' -and $_.id -gt $edited.id -and $_.task_id -eq $edited.task_id })
+    Assert-Lab ($newWork.Count -eq 2 -and $newWork[0].operation_id -cne $newWork[1].operation_id) 'actual GUI generated two independent processing rounds'
+    foreach($row in $newWork){
+        Assert-Lab ($row.operation_id -cmatch '^timeline:v2:' -and @($newState.rows | Where-Object { $_.operation_id -ceq $row.operation_id -and $_.log_type -ceq 'queue' }).Count -eq 1) 'actual v2 processing round and related queue exit are linked'
+    }
+    $result.newWork=$newWork
+    $result.editedNote=$edited
+    Scroll-Detail
+    $result.workScreenshot = Save-WizardSnapshot (Get-ProductWindow $gui.Id) '02-current-rounds'
+}
+function Test-FreshCreation {
+    Click-InstalledGui $gui.Id '^新增取号'
+    Start-Sleep -Milliseconds 350
+    Set-GuiText '部门 / 团队' '综合业务部' -Choose
+    Set-GuiText '输入或选择对接人|对接人' '陈同事' -Choose
+    Set-GuiText '输入或选择事项类型|事项类型' '合同审查'
+    Set-GuiText '一句话说明|事项标题' '核对履约通知'
+    Click-InstalledGui $gui.Id '^保存并取号$'
+    Wait-Lab { @( (Invoke-Fixture 'snapshot').tasks | Where-Object title -ceq '核对履约通知' ).Count -eq 1 } 10 'new database did not save the first GUI item'
+    Assert-Lab ((Get-Names) -notcontains $reminder) 'creating the first matter did not show the upgrade notice'
 }
 
 try {
@@ -163,6 +236,9 @@ try {
             $after = ConvertTo-Json -InputObject $result.after[$key] -Depth 25 -Compress
             Assert-Lab ($before -ceq $after) "migration and GUI read preserved $key"
         }
+        Test-CurrentRounds
+    } else {
+        Test-FreshCreation
     }
     Exit-FromTray $gui
     $gui = Start-Application 'candidate-restarted'
