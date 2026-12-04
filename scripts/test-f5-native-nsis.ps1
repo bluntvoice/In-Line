@@ -37,6 +37,8 @@ public static class F5WizardNative {
     [DllImport("user32.dll", SetLastError=true)]
     public static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")]
+    public static extern bool SetPhysicalCursorPos(int x, int y);
+    [DllImport("user32.dll")]
     public static extern uint GetDpiForWindow(IntPtr window);
     [DllImport("user32.dll")]
     public static extern bool SetForegroundWindow(IntPtr window);
@@ -221,8 +223,12 @@ function Exit-FromTray($Product) {
         $icon = Find-TrayControl $name
     }
     $point = [Windows.Point]::new(0,0)
-    Assert-Lab ($icon.TryGetClickablePoint([ref]$point)) 'located the product notification icon on the isolated desktop'
-    Assert-Lab ([F5WizardNative]::SetCursorPos([int]$point.X,[int]$point.Y)) 'pointed to the actual notification icon'
+    if (!$icon.TryGetClickablePoint([ref]$point)) {
+        $bounds = $icon.Current.BoundingRectangle
+        Assert-Lab (!$icon.Current.IsOffscreen -and !$bounds.IsEmpty -and $bounds.Width -gt 0 -and $bounds.Height -gt 0) 'the actual notification icon has a visible rectangle'
+        $point = [Windows.Point]::new($bounds.X+$bounds.Width/2,$bounds.Y+$bounds.Height/2)
+    }
+    Assert-Lab ([F5WizardNative]::SetPhysicalCursorPos([int]$point.X,[int]$point.Y)) 'pointed to the actual notification icon at physical screen coordinates'
     [F5WizardNative]::mouse_event(8,0,0,0,[UIntPtr]::Zero)
     [F5WizardNative]::mouse_event(16,0,0,0,[UIntPtr]::Zero)
     $quit = $null
@@ -842,8 +848,20 @@ try {
         $field.SetFocus()
         $value = $null
         Assert-Lab ($field.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern,[ref]$value) -and !$value.Current.IsReadOnly) 'title input supports the real WebView Value pattern'
-        $value.SetValue('原生合成写事务 0422')
-        Assert-Lab ($value.Current.Value -ceq '原生合成写事务 0422') 'actual GUI editor carries the unique task write value'
+        $expectedTitle = '原生合成写事务 0422'
+        $value.SetValue($expectedTitle)
+        Start-Sleep -Milliseconds 200
+        if ($value.Current.Value -cne $expectedTitle) {
+            Focus-VerifiedProduct $gui.Id
+            $field.SetFocus()
+            [Windows.Forms.Clipboard]::SetText($expectedTitle)
+            try {
+                [Windows.Forms.SendKeys]::SendWait('^a')
+                [Windows.Forms.SendKeys]::SendWait('^v')
+                Wait-Lab { $value.Current.Value -ceq $expectedTitle } 5 'the actual title edit did not accept native text input'
+            } finally { [Windows.Forms.Clipboard]::Clear() }
+        }
+        Assert-Lab ($value.Current.Value -ceq $expectedTitle) 'actual GUI editor carries the unique task write value'
         $targets = @($gui)
         $attempt = Run-Wizard $candidate 'real GUI write overlaps maintenance authorization' install yes
         node (Join-Path $PSScriptRoot 'f5-r1-gui-write.mjs') verify $database
