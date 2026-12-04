@@ -21,15 +21,31 @@ if ($ProductCommit -cnotmatch '^[a-f0-9]{40}$' -or $ProductTree -cnotmatch '^[a-
     $InstallerSha256 -notmatch '^[a-f0-9]{64}$' -or $BuildRun -cnotmatch '^[0-9]+$') {
     throw 'A full candidate commit, tree, installer digest and build run are required.'
 }
-if ($env:GITHUB_SHA -cne $ProductCommit -or (git rev-parse HEAD) -cne $ProductCommit -or
-    (git rev-parse 'HEAD^{tree}') -cne $ProductTree -or (git rev-parse "$base^{tree}") -cne $baseTree -or
+$driver = git rev-parse HEAD
+if ($env:GITHUB_SHA -cne $driver -or
+    (git rev-parse "$ProductCommit^{tree}") -cne $ProductTree -or (git rev-parse "$base^{tree}") -cne $baseTree -or
     (git rev-parse "$initialCandidate^") -cne $base -or (git status --porcelain)) {
     throw 'The checked-out candidate, driver or base identity differs from the requested source.'
 }
 git merge-base --is-ancestor $initialCandidate $ProductCommit
 if ($LASTEXITCODE) { throw 'The candidate does not descend from the frozen stage 1 change.' }
 $ref = gh api "repos/$repository/git/ref/heads/$branch" --jq '.object.sha'
-if ($LASTEXITCODE -or $ref -cne $ProductCommit) { throw 'The authorized branch no longer points to the candidate.' }
+if ($LASTEXITCODE -or $ref -cne $driver) { throw 'The authorized branch no longer points to this driver.' }
+$driverChanges = @()
+if ($driver -cne $ProductCommit) {
+    if ($ProductCommit -cne '50260773141406afe5506ab856acc1fea8875168' -or
+        $ProductTree -cne '0359ae2c15175115421347a4059cdaa68557d1c3') {
+        throw 'Only the frozen stage 1 repair can be verified with a later driver.'
+    }
+    git merge-base --is-ancestor $ProductCommit $driver
+    if ($LASTEXITCODE) { throw 'The driver must descend from the built candidate.' }
+    $driverChanges = @(git diff --name-only --no-renames $ProductCommit $driver)
+    if ($LASTEXITCODE -or @($driverChanges | Where-Object { $_ -cnotin @(
+        '.github/workflows/native-nsis-acceptance.yml','scripts/test-f5-native-nsis.ps1',
+        'scripts/f5-r1-isolated-provenance.ps1','scripts/f5-r1-gui-write.mjs') }).Count -ne 0) {
+        throw 'The driver includes changes beyond the isolated verification scripts.'
+    }
+}
 $run = gh api "repos/$repository/actions/runs/$BuildRun" | ConvertFrom-Json
 if ($LASTEXITCODE -or $run.repository.full_name -cne $repository -or $run.head_repository.full_name -cne $repository -or
     $run.path -cne '.github/workflows/dev-build.yml' -or $run.event -ne 'workflow_dispatch' -or
@@ -73,7 +89,7 @@ foreach ($record in $actual.records) {
 New-Item -ItemType Directory -Path release/f5-native -Force | Out-Null
 [pscustomobject]@{
     branch=$branch; base=$base; baseTree=$baseTree; candidate=$ProductCommit; tree=$ProductTree;
-    driver=(git rev-parse HEAD); buildRun=$BuildRun; artifact=$artifact[0].id;
+    driver=$driver; driverOnlyChangedPaths=$driverChanges; buildBranch=$run.head_branch; buildRun=$BuildRun; artifact=$artifact[0].id;
     artifactSha256=$archiveHash; installerSha256=$InstallerSha256; programs=$actual.records
 } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath release/f5-native/provenance.json -Encoding utf8
 

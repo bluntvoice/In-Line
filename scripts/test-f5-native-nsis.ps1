@@ -10,9 +10,9 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
     $env:RUNNER_OS -ne 'Windows' -or $env:GITHUB_REPOSITORY -ne 'bluntvoice/In-Line' -or
     ($env:GITHUB_REF -ne 'refs/heads/codex/v050-f1-f2-f3' -and
         !($env:GITHUB_REF -ceq 'refs/heads/diagnostics/v050-f5-r1-phase1-20261204' -and
-          $ProductCommit -ceq $env:GITHUB_SHA -and (git rev-parse HEAD) -ceq $ProductCommit -and
+          (git rev-parse HEAD) -ceq $env:GITHUB_SHA -and
           $env:F5_R1_CANDIDATE_TREE -cmatch '^[a-f0-9]{40}$' -and
-          (git rev-parse 'HEAD^{tree}') -ceq $env:F5_R1_CANDIDATE_TREE -and
+          (git rev-parse "$ProductCommit^{tree}") -ceq $env:F5_R1_CANDIDATE_TREE -and
           (Test-Path -LiteralPath (Join-Path $OutputDirectory 'provenance.json') -PathType Leaf)))) {
     throw 'F5 native acceptance requires the approved hosted Windows workflow.'
 }
@@ -814,11 +814,22 @@ try {
         $stopped = Run-Wizard $candidate 'verified preparation helper exits abnormally' install no
         Assert-Lab ($stopped.exitCode -ne 0 -and $stopped.abnormalHelper.pid -gt 0 -and
             $stopped.pauses.Count -eq 0 -and !$heldMcp.HasExited) 'unusual guard exit safely stops NSIS without ordinary Retry or target exit'
-        Assert-RetryPreflight $oldPrograms
+        Assert-Lab ((Copy-ProgramState) -ceq $oldPrograms) 'abnormal preparation exit preserved the complete old file group'
+        Assert-Lab (!(Test-Path -LiteralPath (Join-Path $install '.in-line-install-preparation')) -and
+            !(Test-Path -LiteralPath (Join-Path $install '.in-line-install-transaction'))) 'OS released the abandoned preparation without a transaction journal'
+        $unusedLock=Join-Path $install '.in-line-install.lock'
+        if (Test-Path -LiteralPath $unusedLock) {
+            $released=[IO.File]::Open($unusedLock,'Open','ReadWrite','None')
+            try { Assert-Lab ($released.Length -eq 0) 'the abandoned lock is unheld and empty, as required by launch admission' }
+            finally { $released.Dispose() }
+        }
+        $available = Probe-Mcp $sidecar 93
+        Close-Mcp $available
         Close-Mcp $heldMcp
         $normal = Run-Wizard $candidate 'start safely after the original helper exits' install
         Assert-Lab ($normal.exitCode -eq 0) 'next real wizard resumes with a verified complete installation'
         Assert-Payload
+        Assert-Lab (!(Test-Path -LiteralPath (Join-Path $install '.in-line-install.lock'))) 'normal reinstall removed the unused lock file'
         $reconnected = Probe-Mcp $sidecar 92
         Close-Mcp $reconnected
         return
@@ -839,7 +850,12 @@ try {
             Assert-Lab ($stopped.exitCode -ne 0 -and $stopped.pauses.Count -eq 0 -and
                 @($stopped.receipts | Where-Object { $_.reason -eq 'transaction' -and $_.rolledBack }).Count -eq 1) 'actual NSIS rolled back a metadata write fault without offering ordinary Retry'
             Assert-RetryPreflight $oldPrograms
-        } finally { Set-Acl -LiteralPath $registry -AclObject $registrationAcl }
+        } finally {
+            $registrySubkey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\In Line'
+            $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($registrySubkey,[Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,[Security.AccessControl.RegistryRights]::ChangePermissions)
+            try { [Microsoft.Win32.RegistryAclExtensions]::SetAccessControl($key,$registrationAcl) }
+            finally { $key.Dispose() }
+        }
         $normal = Run-Wizard $candidate 'install with original registration access restored' install
         Assert-Lab ($normal.exitCode -eq 0) 'next NSIS installation succeeded after verified rollback'
         Assert-Payload
