@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('single','multiple','desktop','tray','uninstall','foreign-user','retry','rollback','helper-exit','gui-retry','write-fault','gui-write','v8','v15','v16')][string]$Scenario,
+    [Parameter(Mandatory)][ValidateSet('single','multiple','desktop','tray','uninstall','foreign-user','retry','rollback','helper-exit','gui-retry','write-fault','gui-write','fresh','v8','v15','v16')][string]$Scenario,
     [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{40}$')][string]$ProductCommit,
     [Parameter(Mandatory)][string]$PackageDirectory,
     [Parameter(Mandatory)][string]$OutputDirectory
@@ -38,6 +38,8 @@ public static class F5WizardNative {
     public static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")]
     public static extern uint GetDpiForWindow(IntPtr window);
+    [DllImport("user32.dll")]
+    public static extern bool SetForegroundWindow(IntPtr window);
     [DllImport("user32.dll")]
     public static extern void mouse_event(uint flags, uint x, uint y, uint data, UIntPtr extra);
 }
@@ -136,6 +138,29 @@ function Invoke-LabControl($Control) {
     $invoke = $null
     Assert-Lab ($Control -and $Control.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) 'expected visible control exposes a native invoke action'
     $invoke.Invoke()
+}
+function Click-WebViewControl($Window,$Control) {
+    Assert-Lab ($null -ne $Window -and $null -ne $Control) 'the expected WebView control is present'
+    [void][F5WizardNative]::SetForegroundWindow([IntPtr]$Window.Current.NativeWindowHandle)
+    $point = [Windows.Point]::new()
+    if (!$Control.TryGetClickablePoint([ref]$point)) {
+        $bounds = $Control.Current.BoundingRectangle
+        Assert-Lab ($bounds.Width -gt 0 -and $bounds.Height -gt 0 -and !$Control.Current.IsOffscreen) 'WebView control bounds are visible'
+        $point = [Windows.Point]::new($bounds.X+$bounds.Width/2,$bounds.Y+$bounds.Height/2)
+    }
+    Assert-Lab ([F5WizardNative]::SetCursorPos([int]$point.X,[int]$point.Y)) 'pointed to the actual WebView control'
+    [F5WizardNative]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
+    [F5WizardNative]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
+}
+function Describe-ProductControls($Window,[string]$Label) {
+    if (!$Window) { return }
+    $controls = foreach ($node in $Window.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)) {
+        try {
+            $item = $node.Current
+            if ($item.Name -and !$item.IsOffscreen) { @{name=$item.Name; type=$item.ControlType.ProgrammaticName} }
+        } catch [Windows.Automation.ElementNotAvailableException] {}
+    }
+    $controls | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $OutputDirectory "$Label-uia.json") -Encoding utf8
 }
 function Find-TrayControl([string]$Name) {
     foreach ($window in (Window-List)) {
@@ -236,7 +261,7 @@ function Read-Receipt([string]$TempRoot) {
         } catch [System.IO.IOException] {}
     }
 }
-function Run-Wizard([string]$Exe, [string]$Label, [string]$Mode, [string]$Consent = '', [scriptblock]$BeforeRetry) {
+function Run-Wizard([string]$Exe, [string]$Label, [string]$Mode, [string]$Consent = '', [scriptblock]$BeforeRetry, [scriptblock]$BeforeInstall) {
     $temp = Join-Path $lab ('attempt-' + $operations.Count)
     [void][IO.Directory]::CreateDirectory($temp)
     $arguments = switch ($Mode) {
@@ -316,7 +341,7 @@ function Run-Wizard([string]$Exe, [string]$Label, [string]$Mode, [string]$Consen
                                     $observer = Start-LabProgram $node @((Join-Path $PSScriptRoot 'f5-r1-gui-write.mjs'), 'observe', $database, $sampleFile) 'gui-write-observer' $lab
                                     Wait-Lab { Test-Path -LiteralPath "$sampleFile.ready" } 5 'SQLite writer observer did not become ready'
                                     Assert-Lab (!(Test-Path -LiteralPath $sampleFile)) 'database writer was idle immediately before the GUI Save action'
-                                    Invoke-LabControl $script:guiWriteSave
+                                    Click-WebViewControl (Get-ProductWindow $targets[0].Id) $script:guiWriteSave
                                     Wait-Lab { Test-Path -LiteralPath $sampleFile } 10 'the actual GUI write did not acquire a SQLite writer lock'
                                     $action.guiWriteConsentAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
                                 }
@@ -377,7 +402,7 @@ function Run-Wizard([string]$Exe, [string]$Label, [string]$Mode, [string]$Consen
                         $action.lastWindows = @($action.lastWindows | Where-Object { $_.className -ne $view.className -or $_.window -ne $view.window })
                         $action.lastWindows += $view
                     }
-                    if ($Scenario -eq 'retry' -and !$action.welcomeScreenshot -and
+                    if ($Scenario -in @('retry','fresh') -and !$action.welcomeScreenshot -and
                         @($view.controls | Where-Object name -match '安装或升级前.*系统托盘').Count -gt 0) {
                         $action.welcomeScreenshot = Save-WizardSnapshot $window ("welcome-"+$program.Id)
                     }
@@ -436,6 +461,10 @@ function Run-Wizard([string]$Exe, [string]$Label, [string]$Mode, [string]$Consen
                             $cliInput = Start-LabProgram $cliExe @('data','backup','--format','json','--execute','--input','-') 'cli-input' $lab
                             $script:clients.Add($cliInput)
                             Assert-Lab (!$cliInput.WaitForExit(200)) 'real CLI is blocked waiting for synthetic input before preflight'
+                        }
+                        if ($BeforeInstall -and !$action.beforeInstall -and $name.Replace('&','').Trim() -match '^(Install|安装)(\s*\([A-Za-z]\))?\s*>?$') {
+                            & $BeforeInstall
+                            $action.beforeInstall = $true
                         }
                         Press-WizardButton $button
                     }
@@ -661,14 +690,19 @@ function Verify-NativeWriteFault($Candidate, $Manifest) {
         $mcpSize = [long]($Manifest.records | Where-Object name -ceq 'in-line-mcp').bytes
         Assert-Lab ($guiSize -gt 0 -and $mcpSize -gt 1MB) 'actual extracted NSIS executable sizes are known'
         $desiredFree = $guiSize + [long]($mcpSize / 2)
-        $fill = Join-Path $diskRoot 'synthetic-volume-padding.bin'
-        $space = [IO.File]::Open($fill, 'CreateNew', 'Write', 'None')
-        try { $space.SetLength($volume.AvailableFreeSpace - $desiredFree); $space.Flush($true) }
-        finally { $space.Dispose() }
-        $freeBefore = $volume.AvailableFreeSpace
-        Assert-Lab ($freeBefore -gt ($guiSize + 128KB) -and $freeBefore -lt ($guiSize + $mcpSize)) 'NTFS has room for the first payload and the journal but cannot hold the first two programs'
-        $result.writeFaultVolume = @{freeBefore=$freeBefore; guiBytes=$guiSize; mcpBytes=$mcpSize; diskLabel=$volume.VolumeLabel}
-        $stopped = Run-Wizard $Candidate 'disk-full fault during actual NSIS file replacement' install
+        $initialFree = $volume.AvailableFreeSpace
+        $stopped = Run-Wizard $Candidate 'disk-full fault during actual NSIS file replacement' install -BeforeInstall {
+            # Enter the real Install page with ample space. Trigger the fault only
+            # after the directory page's capacity check has already completed.
+            $fill = Join-Path $diskRoot 'synthetic-volume-padding.bin'
+            $space = [IO.File]::Open($fill, 'CreateNew', 'Write', 'None')
+            try { $space.SetLength($volume.AvailableFreeSpace - $desiredFree); $space.Flush($true) }
+            finally { $space.Dispose() }
+            $freeBefore = $volume.AvailableFreeSpace
+            Assert-Lab ($freeBefore -gt ($guiSize + 128KB) -and $freeBefore -lt ($guiSize + $mcpSize)) 'NTFS has room for the first payload and journal but cannot hold the first two files'
+            $result.writeFaultVolume = @{initialFree=$initialFree; freeBefore=$freeBefore; guiBytes=$guiSize; mcpBytes=$mcpSize; diskLabel=$volume.VolumeLabel}
+        }
+        Assert-Lab $stopped.beforeInstall 'space was reduced at the actual Install action after native directory preflight'
         Assert-Lab ($stopped.exitCode -ne 0 -and $stopped.pauses.Count -eq 0 -and
             @($stopped.receipts | Where-Object { $_.reason -eq 'transaction' -and $_.rolledBack -and
                 $_.message -match 'not enough space|insufficient disk space|disk is full|磁盘空间不足' }).Count -eq 1) 'the actual installer classified the write failure and rolled back the partially created payload'
@@ -715,6 +749,15 @@ try {
         $verification.PayloadMatched -and $payload.build.exactCommit -eq $ProductCommit -and !$payload.build.sourceDirty -and
         $payload.records.Count -eq 3 -and $payload.build.databaseSchemaVersion -eq 16 -and $payload.build.mcpVersion -eq 1) 'exact product artifact and payload provenance'
 
+    if ($Scenario -eq 'fresh') {
+        $clean = Run-Wizard $candidate 'actual new installation with no files or processes present' install
+        Assert-Lab ($clean.exitCode -eq 0 -and $clean.pauses.Count -eq 0) 'exact candidate completed direct fresh installation'
+        Assert-Payload
+        $passive = Run-Wizard $candidate 'unoccupied passive installation' passive
+        Assert-Lab ($passive.exitCode -eq 0 -and $passive.pauses.Count -eq 0) 'unoccupied passive installation succeeded without an interactive retry'
+        Assert-Payload
+        return
+    }
     if ($Scenario -eq 'write-fault') {
         Verify-NativeWriteFault $candidate $payload
         return
@@ -743,18 +786,22 @@ try {
     $sidecar = Join-Path $install 'in-line-mcp.exe'
     if ($Scenario -eq 'foreign-user') {
         Verify-ForeignAccount $candidate $sidecar $oldPrograms
+        $unblocked = Run-Wizard $candidate 'install after independent synthetic client disconnected normally' install
+        Assert-Lab ($unblocked.exitCode -eq 0) 'installation succeeds once the independent SID has released its file'
         Assert-Payload
         return
     }
     if ($Scenario -eq 'gui-write') {
+        Use-SyntheticDatabase 'seed-v8' 8
         $gui = Start-LabProgram (Join-Path $install 'in-line.exe') @() 'gui-with-synthetic-write' $lab
         Wait-Lab { Get-ReadyMainWindow $gui.Id } 40 'original GUI renderer did not become ready'
-        Use-SyntheticDatabase 'seed' 16
+        Use-SyntheticDatabase 'verify' 16
         node (Join-Path $PSScriptRoot 'f5-r1-gui-write.mjs') prepare $database
         Assert-Lab ($LASTEXITCODE -eq 0) 'isolated database now has the uniquely marked GUI write witness'
         $window = Get-ReadyMainWindow $gui.Id
-        # The fixture is inserted externally, so use the real application's refresh before editing.
-        Invoke-LabControl (Find-LabControl $window ([Windows.Automation.ControlType]::Button) '^待办队列')
+        $window.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern).SetWindowVisualState([Windows.Automation.WindowVisualState]::Maximized)
+        Click-WebViewControl $window (Find-LabControl $window ([Windows.Automation.ControlType]::Button) '^待办队列')
+        Describe-ProductControls (Get-ProductWindow $gui.Id) 'gui-write-before-row'
         Wait-Lab { Find-LabControl (Get-ProductWindow $gui.Id) ([Windows.Automation.ControlType]::Text) '^F5 合成事项$' } 15 'synthetic task was not displayed'
         $taskRow = Find-LabControl $window ([Windows.Automation.ControlType]::Text) '^F5 合成事项$'
         $point = [Windows.Point]::new()
@@ -762,7 +809,8 @@ try {
         [F5WizardNative]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
         [F5WizardNative]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
         Wait-Lab { Find-LabControl (Get-ProductWindow $gui.Id) ([Windows.Automation.ControlType]::Button) '^编辑$' } 10 'task detail edit control missing'
-        Invoke-LabControl (Find-LabControl (Get-ProductWindow $gui.Id) ([Windows.Automation.ControlType]::Button) '^编辑$')
+        $window = Get-ProductWindow $gui.Id
+        Click-WebViewControl $window (Find-LabControl $window ([Windows.Automation.ControlType]::Button) '^编辑$')
         Wait-Lab { Find-LabControl (Get-ProductWindow $gui.Id) ([Windows.Automation.ControlType]::Button) '^保存修改$' } 10 'actual edit form did not become ready'
         $window = Get-ProductWindow $gui.Id
         $field = Find-LabControl $window ([Windows.Automation.ControlType]::Edit) '^事项标题'
@@ -789,7 +837,9 @@ try {
         Use-SyntheticDatabase 'seed' 16
         $grant = Seed-SyntheticAuthorization
         $window = Get-ReadyMainWindow $gui.Id
-        Invoke-LabControl (Find-LabControl $window ([Windows.Automation.ControlType]::Button) '^新增取号')
+        $window.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern).SetWindowVisualState([Windows.Automation.WindowVisualState]::Maximized)
+        Click-WebViewControl $window (Find-LabControl $window ([Windows.Automation.ControlType]::Button) '^新增取号')
+        Describe-ProductControls (Get-ProductWindow $gui.Id) 'gui-retry-after-new'
         Wait-Lab { Find-LabControl (Get-ProductWindow $gui.Id) ([Windows.Automation.ControlType]::Button) '保存并取号' } 10 'actual task form did not become visible'
         $targets = @($gui)
         $upgrade = Run-Wizard $candidate 'GUI refuses to close an open task form' install yes -BeforeRetry {
@@ -798,7 +848,7 @@ try {
             Assert-Lab ($count -eq 1 -and 'confirmation_unavailable' -in $receipts.reason -and !$gui.HasExited) 'open task form blocked cooperative exit and kept the same installer visible'
             $window = Get-ProductWindow $gui.Id
             Assert-Lab ($null -ne (Find-LabControl $window ([Windows.Automation.ControlType]::Button) '保存并取号')) 'task form was preserved'
-            Invoke-LabControl (Find-LabControl $window ([Windows.Automation.ControlType]::Button) '^取消$')
+            Click-WebViewControl $window (Find-LabControl $window ([Windows.Automation.ControlType]::Button) '^取消$')
             Exit-FromTray $gui
         }
         Assert-Lab ($upgrade.exitCode -eq 0 -and $upgrade.pauses.Count -eq 1 -and
@@ -837,24 +887,27 @@ try {
     if ($Scenario -eq 'rollback') {
         # The seed is a verified original NSIS installation in a disposable runner.
         # Permit the guard to read/snapshot registration, then reject the metadata write.
-        $registrationAcl = Get-Acl -LiteralPath $registry
-        $denied = Get-Acl -LiteralPath $registry
+        $subkey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\In Line'
+        $rights = [Security.AccessControl.RegistryRights]'ReadPermissions,ChangePermissions'
+        $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::CurrentUser,[Microsoft.Win32.RegistryView]::Registry64)
+        $key = $baseKey.OpenSubKey($subkey,[Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,$rights)
+        Assert-Lab ($null -ne $key) 'the original F5 product registration exists in the 64-bit current-user view'
+        $registrationAcl = [Microsoft.Win32.RegistryAclExtensions]::GetAccessControl($key,[Security.AccessControl.AccessControlSections]::Access)
+        $denied = [Microsoft.Win32.RegistryAclExtensions]::GetAccessControl($key,[Security.AccessControl.AccessControlSections]::Access)
         $rule = [Security.AccessControl.RegistryAccessRule]::new(
             [Security.Principal.WindowsIdentity]::GetCurrent().User,
             [Security.AccessControl.RegistryRights]::SetValue,
             [Security.AccessControl.AccessControlType]::Deny)
         $denied.AddAccessRule($rule)
-        Set-Acl -LiteralPath $registry -AclObject $denied
+        [Microsoft.Win32.RegistryAclExtensions]::SetAccessControl($key,$denied)
         try {
             $stopped = Run-Wizard $candidate 'registry refusal after actual product replacement' install
             Assert-Lab ($stopped.exitCode -ne 0 -and $stopped.pauses.Count -eq 0 -and
                 @($stopped.receipts | Where-Object { $_.reason -eq 'transaction' -and $_.rolledBack }).Count -eq 1) 'actual NSIS rolled back a metadata write fault without offering ordinary Retry'
             Assert-RetryPreflight $oldPrograms
         } finally {
-            $registrySubkey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\In Line'
-            $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($registrySubkey,[Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,[Security.AccessControl.RegistryRights]::ChangePermissions)
             try { [Microsoft.Win32.RegistryAclExtensions]::SetAccessControl($key,$registrationAcl) }
-            finally { $key.Dispose() }
+            finally { $key.Dispose(); $baseKey.Dispose() }
         }
         $normal = Run-Wizard $candidate 'install with original registration access restored' install
         Assert-Lab ($normal.exitCode -eq 0) 'next NSIS installation succeeded after verified rollback'

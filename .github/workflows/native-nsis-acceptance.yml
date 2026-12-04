@@ -27,6 +27,10 @@ on:
       isolated_installer_sha256:
         description: Verified NSIS SHA-256 of the authorized F5-R1 candidate
         default: ""
+      isolated_followup:
+        description: Run the fixed same-package stage 1 follow-up scenarios
+        type: boolean
+        default: false
 permissions:
   contents: read
   actions: read
@@ -238,7 +242,7 @@ jobs:
   f5-native:
     if: >-
       github.event_name == 'workflow_dispatch' && inputs.f5_package_run != '' && github.repository == 'bluntvoice/In-Line' &&
-      ((github.ref == 'refs/heads/codex/v050-f1-f2-f3' && inputs.isolated_candidate_tree == '' && inputs.isolated_installer_sha256 == '') ||
+      ((github.ref == 'refs/heads/codex/v050-f1-f2-f3' && inputs.isolated_candidate_tree == '' && inputs.isolated_installer_sha256 == '' && !inputs.isolated_followup) ||
        (github.ref == 'refs/heads/diagnostics/v050-f5-r1-phase1-20261204' && inputs.isolated_candidate_tree != '' && inputs.isolated_installer_sha256 != ''))
     runs-on: windows-2025
     timeout-minutes: 12
@@ -246,7 +250,7 @@ jobs:
       fail-fast: false
       max-parallel: 4
       matrix:
-        scenario: [single, multiple, desktop, tray, uninstall, foreign-user, retry, rollback, helper-exit, gui-retry, write-fault, gui-write, v8, v15, v16]
+        scenario: ${{ fromJSON(inputs.isolated_followup && '["fresh","foreign-user","rollback","gui-retry","gui-write","write-fault"]' || '["fresh","single","multiple","desktop","tray","uninstall","foreign-user","retry","rollback","helper-exit","gui-retry","write-fault","gui-write","v8","v15","v16"]') }}
     steps:
       - uses: actions/checkout@v7
         with:
