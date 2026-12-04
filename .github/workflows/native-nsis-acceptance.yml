@@ -30,6 +30,35 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  phase2-host-probe:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'bluntvoice/In-Line' && github.ref == 'refs/heads/diagnostics/v050-f5-r1-phase2-20261204' && inputs.f5_package_run == 'phase2-host-probe' && inputs.product_ref == 'b5f22c509a18fb3abaf88c37ae844e5da61dba71'
+    runs-on: windows-latest
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        source: [stage1, stage2]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Repeat the unchanged MCP host assertions with safe failure detail
+        shell: pwsh
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          PROBE_SOURCE: ${{ matrix.source }}
+        run: ./scripts/phase2-probe-host.ps1
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: phase2-host-probe-${{ matrix.source }}-${{ github.run_attempt }}
+          path: phase2-host-evidence/**
+          if-no-files-found: error
+          retention-days: 14
   phase2-history:
     if: github.event_name == 'workflow_dispatch' && github.repository == 'bluntvoice/In-Line' && github.ref == 'refs/heads/diagnostics/v050-f5-r1-phase2-20261204' && inputs.f5_package_run == '47287201683' && inputs.product_ref == 'b5f22c509a18fb3abaf88c37ae844e5da61dba71'
     runs-on: windows-2025
