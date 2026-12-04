@@ -89,7 +89,14 @@ client configuration, authorization, data and paired migration backups. Use
 normal client reconnect after maintenance. Cleanup of an abandoned preparation
 never authorizes removing a pending recovery journal.
 
-The wizard reports a short reason and verified process names/PIDs where known.
+The interactive installer pauses for verified pre-write refusals. The wizard
+reports a short reason and verified process names/PIDs where known. Use the tray
+Exit command or disconnect the corresponding legacy MCP client, then choose
+Retry in the same wizard. Each attempt starts a fresh guard after the previous
+one exits and revalidates occupancy before entering the existing transaction.
+Cancel ends the installation. Transaction errors, unconfirmed recovery and
+helper errors keep their existing stop behavior. Silent setup cannot authorize
+an interactive shutdown.
 Structured failure details are stored in a current-user-only temporary log.
 
 ## Known compatibility limit: prolonged helper waits

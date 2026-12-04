@@ -26,6 +26,7 @@ namespace InLine.Installer {
   }
   sealed class ExclusiveAccessFailure : IOException {
    public readonly int Win32Error;
+   public bool IsSharingConflict { get { return Win32Error==32||Win32Error==33; } }
    public ExclusiveAccessFailure(int code,string name) : base("Cannot exclusively open target file (Windows error "+code+"): "+name) { Win32Error=code; }
   }
   sealed class Target : IDisposable {
@@ -254,7 +255,7 @@ namespace InLine.Installer {
     if(!entry.Existed) continue;
     try { using(Open(Path.Combine(root,entry.Name),false)) {} }
     catch(ExclusiveAccessFailure blocked) {
-     if(blocked.Win32Error==32||blocked.Win32Error==33) return true;
+     if(blocked.IsSharingConflict) return true;
      throw;
     }
    }
@@ -405,8 +406,11 @@ namespace InLine.Installer {
     result.Code=1; result.Message=error.Message+" Installation stopped; no process was terminated.";
     var refusal=error as PreparationFailure;
     var openFailure=error as ExclusiveAccessFailure;
-    result.Reason=refusal!=null?refusal.Reason:((operation=="finalize"||operation=="rollback"||Directory.Exists(folder))?"transaction":
-     (error is UnauthorizedAccessException||(openFailure!=null&&openFailure.Win32Error==5)?"permission":"file_preflight"));
+    if(operation=="finalize"||operation=="rollback"||ownedFolder||Directory.Exists(folder)) result.Reason="transaction";
+    else if(refusal!=null) result.Reason=refusal.Reason;
+    else if(openFailure!=null&&openFailure.IsSharingConflict) result.Reason="file_busy";
+    else if(error is UnauthorizedAccessException||(openFailure!=null&&openFailure.Win32Error==5)) result.Reason="permission";
+    else result.Reason="file_preflight";
     if(operation=="rollback"&&mutated) { result.Code=2; result.Message+=" Recovery incomplete; retain backups and do not launch this installation."; }
     if(mutated&&prepared) {
      try {

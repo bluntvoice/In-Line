@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('single','multiple','desktop','tray','uninstall','foreign-user','v8','v15','v16')][string]$Scenario,
+    [Parameter(Mandatory)][ValidateSet('single','multiple','desktop','tray','uninstall','foreign-user','retry','v8','v15','v16')][string]$Scenario,
     [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{40}$')][string]$ProductCommit,
     [Parameter(Mandatory)][string]$PackageDirectory,
     [Parameter(Mandatory)][string]$OutputDirectory
@@ -149,7 +149,7 @@ function Read-Receipt([string]$TempRoot) {
         } catch [System.IO.IOException] {}
     }
 }
-function Run-Wizard([string]$Exe, [string]$Label, [string]$Mode, [string]$Consent = '') {
+function Run-Wizard([string]$Exe, [string]$Label, [string]$Mode, [string]$Consent = '', [scriptblock]$BeforeRetry) {
     $temp = Join-Path $lab ('attempt-' + $operations.Count)
     [void][IO.Directory]::CreateDirectory($temp)
     $arguments = switch ($Mode) {
@@ -158,7 +158,7 @@ function Run-Wizard([string]$Exe, [string]$Label, [string]$Mode, [string]$Consen
         uninstall { @() }
     }
     $program = Start-LabProgram $Exe $arguments "wizard-$Mode" $temp
-    $action = [ordered]@{label=$Label; mode=$Mode; pid=$program.Id; childPids=@(); exitCode=$null; consent=$null; buttons=@(); receipts=@(); windows=@(); lastWindows=@()}
+    $action = [ordered]@{label=$Label; mode=$Mode; pid=$program.Id; childPids=@(); exitCode=$null; consent=$null; buttons=@(); receipts=@(); windows=@(); lastWindows=@(); pauses=@()}
     $operations.Add($action)
     $cliInput = $null
     if ($Mode -eq 'silent') {
@@ -167,6 +167,7 @@ function Run-Wizard([string]$Exe, [string]$Label, [string]$Mode, [string]$Consen
         $until = [DateTime]::UtcNow.AddSeconds(110)
         $lastButton = ''
         $lastPress = [DateTime]::MinValue
+        $lastPauseReceiptCount = 0
         $uninstallerBodies = @{}
         do {
             if ($Mode -eq 'uninstall' -and !$uninstallerBodies.Count) {
@@ -226,6 +227,24 @@ function Run-Wizard([string]$Exe, [string]$Label, [string]$Mode, [string]$Consen
                     if ($view) {
                         $action.lastWindows = @($action.lastWindows | Where-Object { $_.className -ne $view.className -or $_.window -ne $view.window })
                         $action.lastWindows += $view
+                    }
+                    $retryButton = Wizard-Button $window '^(Retry|重试)\s*(?:\([A-Za-z]\))?$'
+                    if ($retryButton) {
+                        $receipts = @(Read-Receipt $temp)
+                        if ($receipts.Count -le $lastPauseReceiptCount) { continue }
+                        $lastPauseReceiptCount = $receipts.Count
+                        $cancelButton = Wizard-Button $window '^(Cancel|取消)\s*(?:\([A-Za-z]\))?$'
+                        Assert-Lab ($Mode -eq 'install' -and $null -ne $cancelButton) "$Label paused the original installation wizard with Retry and Cancel"
+                        $action.pauses += @{pid=$state.ProcessId; window=$view; receipts=$receipts}
+                        if ($BeforeRetry) {
+                            & $BeforeRetry $action.pauses.Count $receipts
+                            $action.buttons += $retryButton.Current.Name
+                            Press-WizardButton $retryButton
+                        } else {
+                            $action.buttons += $cancelButton.Current.Name
+                            Press-WizardButton $cancelButton
+                        }
+                        continue
                     }
                     $button = Wizard-Button $window '^(Next|Install|Uninstall|Finish|Close|OK|下一步|安装|卸载|完成|关闭|确定)\s*(?:\([A-Za-z]\))?\s*[<>]?$'
                     if (!$button -and $view -and @($view.controls | Where-Object { $_.name -match '安装中止|卸载中止|Installation Aborted|Uninstallation Aborted' }).Count) {
@@ -452,6 +471,12 @@ function Copy-ProgramState {
         Sort-Object Name |
         ForEach-Object { "$($_.Name) $(Read-Hash $_.FullName)" }) -join ';'
 }
+function Assert-RetryPreflight([string]$ProgramState) {
+    Assert-Lab ((Copy-ProgramState) -ceq $ProgramState) 'paused wizard has not replaced any payload'
+    foreach ($state in @('.in-line-install.lock','.in-line-install-preparation','.in-line-install-transaction')) {
+        Assert-Lab (!(Test-Path -LiteralPath (Join-Path $install $state))) "paused wizard did not retain $state"
+    }
+}
 function Close-Mcp($Client) {
     if (!$Client.HasExited) { $Client.StandardInput.Close() }
     Assert-Lab ($Client.WaitForExit(15000)) 'synthetic client EOF completed normal MCP exit'
@@ -493,6 +518,36 @@ try {
         Assert-Payload
         return
     }
+    if ($Scenario -eq 'retry') {
+        Use-SyntheticDatabase 'seed-v8' 8
+        $databaseBefore = Read-Hash $database
+        $registrationBefore = Get-ItemPropertyValue -LiteralPath $registry -Name 'InstallLocation'
+        $held = [IO.File]::Open((Join-Path $install 'WebView2Loader.dll'), 'Open', 'Read', 'Read')
+        try {
+            $cancel = Run-Wizard $candidate 'install waits with a file held by an unrelated process' install
+            Assert-Lab ($cancel.exitCode -ne 0 -and $cancel.pauses.Count -eq 1) 'cancel stopped the blocked wizard'
+            Assert-RetryPreflight $oldPrograms
+            Assert-Lab ((Read-Hash $database) -eq $databaseBefore -and
+                (Get-ItemPropertyValue -LiteralPath $registry -Name 'InstallLocation') -ceq $registrationBefore) 'cancel preserved the isolated database and registration'
+            Use-SyntheticDatabase 'verify' 8
+            $upgrade = Run-Wizard $candidate 'release file after repeated in-place refusals' install -BeforeRetry {
+                param($count, $receipts)
+                Assert-RetryPreflight $oldPrograms
+                Assert-Lab ((Read-Hash $database) -eq $databaseBefore) 'the blocked retry did not migrate the database'
+                Assert-Lab (@($receipts | Where-Object reason -in @('holder_unverified','file_busy')).Count -eq $count) 'each retry obtained a fresh sharing-conflict receipt'
+                if ($count -eq 3) { $held.Dispose() }
+            }
+            Assert-Lab ($upgrade.exitCode -eq 0 -and $upgrade.pauses.Count -eq 3 -and
+                @($upgrade.pauses | Where-Object pid -ne $upgrade.pid).Count -eq 0) 'the same NSIS process installed after three retries'
+            Assert-Lab (@($upgrade.windows | ForEach-Object controls | Where-Object name -match '安装或升级前.*系统托盘').Count -gt 0) 'welcome page included instructions for full tray exit'
+            Assert-Payload
+            Assert-Lab ((Read-Hash $database) -eq $databaseBefore) 'successful file replacement left migration to the application startup'
+            $fresh = Start-LabProgram (Join-Path $install 'in-line.exe') @() 'gui-after-retry' $lab
+            Wait-Lab { Get-ReadyMainWindow $fresh.Id } 40 'installed GUI did not open after the blocked retry'
+            Use-SyntheticDatabase 'verify' 16
+        } finally { $held.Dispose() }
+        return
+    }
     $targets = @()
     $grant = $null
     if ($Scenario -in @('desktop','tray','uninstall')) {
@@ -525,11 +580,16 @@ try {
             }
             $witness
         })
-        $refusal = Run-Wizard $candidate 'legacy interactive upgrade with holder' install
-        $known = @($refusal.receipts | ForEach-Object { $_.holders } | Where-Object confirmed | ForEach-Object pid)
-        Assert-Lab (@($witnesses | Where-Object HasExited).Count -eq 0 -and (Copy-ProgramState) -ceq $oldPrograms -and
-            'legacy_holder' -in $refusal.receipts.reason -and @($witnesses | Where-Object { $_.Id -notin $known }).Count -eq 0) 'legacy offer stops and preserves all confirmed old holders'
-        foreach ($witness in $witnesses) { Close-Mcp $witness }
+        $legacyUpgrade = Run-Wizard $candidate 'legacy interactive upgrade with in-place retry' install -BeforeRetry {
+            param($count, $receipts)
+            Assert-RetryPreflight $oldPrograms
+            $known = @($receipts | ForEach-Object { $_.holders } | Where-Object confirmed | ForEach-Object pid)
+            Assert-Lab ($count -eq 1 -and @($witnesses | Where-Object HasExited).Count -eq 0 -and
+                'legacy_holder' -in $receipts.reason -and @($witnesses | Where-Object { $_.Id -notin $known }).Count -eq 0) 'legacy pause preserved all confirmed old holders'
+            foreach ($witness in $witnesses) { Close-Mcp $witness }
+        }
+        Assert-Lab ($legacyUpgrade.exitCode -eq 0 -and $legacyUpgrade.pauses.Count -eq 1 -and
+            $legacyUpgrade.pauses[0].pid -eq $legacyUpgrade.pid) 'legacy upgrade completed in the original wizard after ordinary disconnect'
     }
     if ($Scenario -eq 'multiple') {
         $other = Join-Path $lab 'other-install'
@@ -558,7 +618,8 @@ try {
         Use-SyntheticDatabase 'verify' 16
     } else {
         $upgrade = if ($legacy) {
-            Run-Wizard $candidate 'approved legacy transition after normal disconnect' silent
+            Assert-Lab ($null -ne $legacyUpgrade) 'paired legacy package exercised the retry transition'
+            $legacyUpgrade
         } else {
             Run-Wizard $candidate 'running product interactive upgrade' install yes
         }
