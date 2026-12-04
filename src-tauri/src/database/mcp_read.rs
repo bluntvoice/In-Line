@@ -167,6 +167,7 @@ impl Database {
             Ok(Self {
                 backup_dir: PathBuf::new(),
                 connection: Arc::new(Mutex::new(Some(copy))),
+                existed_at_startup: false,
                 #[cfg(test)]
                 fail_mcp_verification: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             })
