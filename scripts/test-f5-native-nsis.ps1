@@ -69,8 +69,8 @@ public static class F5WizardNative {
         }, IntPtr.Zero);
         rect = new Rect();
         if(count != 1) return -1;
-        // tray-icon 0.24.1 starts its internal id at 1. In Line registers one icon.
-        var icon = new IconIdentifier { Size=(uint)Marshal.SizeOf(typeof(IconIdentifier)), Window=found, Id=1 };
+        // In tray-icon 0.24.1, the default public id uses counter 1, then the first native icon uses 2.
+        var icon = new IconIdentifier { Size=(uint)Marshal.SizeOf(typeof(IconIdentifier)), Window=found, Id=2 };
         return Shell_NotifyIconGetRect(ref icon,out rect);
     }
     [DllImport("user32.dll")]
