@@ -23,7 +23,7 @@ if ($env:GITHUB_REF -ceq 'refs/heads/diagnostics/v050-f5-r1-phase1-20261204') {
         throw 'The input package or this driver does not match the isolated provenance check.'
     }
 }
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing.Common
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing.Common, System.Windows.Forms
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -40,6 +40,10 @@ public static class F5WizardNative {
     public static extern uint GetDpiForWindow(IntPtr window);
     [DllImport("user32.dll")]
     public static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")]
+    public static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
     [DllImport("user32.dll")]
     public static extern void mouse_event(uint flags, uint x, uint y, uint data, UIntPtr extra);
 }
@@ -77,9 +81,6 @@ function Start-LabProgram([string]$Path, [string[]]$Arguments, [string]$Tag, [st
     if ($Grant) {
         $info.Environment['IN_LINE_MCP_CLIENT_ID'] = $Grant.clientId
         $info.Environment['IN_LINE_MCP_TOKEN'] = $Grant.token
-    }
-    if ($Tag -in @('gui-with-open-form','gui-with-synthetic-write')) {
-        $info.Environment['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS'] = "--remote-debugging-port=$script:webviewPort --remote-debugging-address=127.0.0.1"
     }
     foreach ($argument in $Arguments) { $info.ArgumentList.Add($argument) }
     if ($Tag -in @('mcp','cli-input','gui-write-observer')) {
@@ -142,10 +143,53 @@ function Invoke-LabControl($Control) {
     Assert-Lab ($Control -and $Control.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) 'expected visible control exposes a native invoke action'
     $invoke.Invoke()
 }
-function Invoke-IsolatedWebView([string]$Action) {
-    $out = node (Join-Path $PSScriptRoot 'f5-r1-webview-probe.mjs') $script:webviewPort $Action
-    if ($LASTEXITCODE -ne 0) { throw "Installed WebView action failed: $Action ($out)" }
-    Assert-Lab (($out | ConvertFrom-Json).output -eq $true) "installed WebView executed $Action"
+function Get-WebControl([int]$ProductId,[string]$Name,[string]$Kind) {
+    $deadline = [DateTime]::UtcNow.AddSeconds(8)
+    do {
+        $window = Get-ProductWindow $ProductId
+        if ($window) {
+            $root = [Windows.Automation.AutomationElement]::FromHandle([IntPtr]$window.Current.NativeWindowHandle)
+            foreach ($candidate in $root.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)) {
+                try {
+                    $item = $candidate.Current
+                    if ($item.IsEnabled -and $item.Name -match $Name -and $item.ControlType.ProgrammaticName -eq "ControlType.$Kind") { return $candidate }
+                } catch [Windows.Automation.ElementNotAvailableException] {}
+            }
+        }
+        Start-Sleep -Milliseconds 160
+    } while ([DateTime]::UtcNow -lt $deadline)
+    Describe-ProductControls (Get-ProductWindow $ProductId) ('control-missing-'+$ProductId)
+    throw "Installed renderer control unavailable ($Kind): $Name"
+}
+function Focus-VerifiedProduct([int]$ProductId) {
+    $current = Get-ProductWindow $ProductId
+    Assert-Lab ($null -ne $current) 'the original GUI top-level window is available'
+    [void][F5WizardNative]::SetForegroundWindow([IntPtr]$current.Current.NativeWindowHandle)
+    [uint32]$owner=0
+    [void][F5WizardNative]::GetWindowThreadProcessId([F5WizardNative]::GetForegroundWindow(),[ref]$owner)
+    Assert-Lab ($owner -eq $ProductId) 'input focus belongs to the verified installed GUI PID'
+}
+function Click-InstalledGui([int]$ProductId,[string]$Name,[string]$Kind='Button') {
+    $node = Get-WebControl $ProductId $Name $Kind
+    if ($node.Current.IsOffscreen) {
+        $scroll=$null
+        if ($node.TryGetCurrentPattern([Windows.Automation.ScrollItemPattern]::Pattern,[ref]$scroll)) { $scroll.ScrollIntoView() }
+        elseif ($Kind -eq 'Button') { Focus-VerifiedProduct $ProductId; $node.SetFocus() }
+        Start-Sleep -Milliseconds 150
+    }
+    $invoke=$null
+    if ($node.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$invoke)) { $invoke.Invoke(); return }
+    Focus-VerifiedProduct $ProductId
+    if ($Kind -eq 'Button') {
+        $node.SetFocus()
+        [Windows.Forms.SendKeys]::SendWait('{ENTER}')
+    } else {
+        $bounds=$node.Current.BoundingRectangle
+        Assert-Lab (!$node.Current.IsOffscreen -and !$bounds.IsEmpty -and
+            [F5WizardNative]::SetCursorPos([int]($bounds.X+$bounds.Width/2),[int]($bounds.Y+$bounds.Height/2))) 'visible product data cell can receive pointer input'
+        [F5WizardNative]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
+        [F5WizardNative]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
+    }
 }
 function Describe-ProductControls($Window,[string]$Label) {
     if (!$Window) { return }
@@ -336,7 +380,7 @@ function Run-Wizard([string]$Exe, [string]$Label, [string]$Mode, [string]$Consen
                                     $observer = Start-LabProgram $node @((Join-Path $PSScriptRoot 'f5-r1-gui-write.mjs'), 'observe', $database, $sampleFile) 'gui-write-observer' $lab
                                     Wait-Lab { Test-Path -LiteralPath "$sampleFile.ready" } 5 'SQLite writer observer did not become ready'
                                     Assert-Lab (!(Test-Path -LiteralPath $sampleFile)) 'database writer was idle immediately before the GUI Save action'
-                                    Invoke-IsolatedWebView 'submit-edit'
+                                    Click-InstalledGui $targets[0].Id '^保存修改$'
                                     Wait-Lab { Test-Path -LiteralPath $sampleFile } 10 'the actual GUI write did not acquire a SQLite writer lock'
                                     $action.guiWriteConsentAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
                                 }
@@ -782,7 +826,6 @@ try {
     }
     if ($Scenario -eq 'gui-write') {
         Use-SyntheticDatabase 'seed-v8' 8
-        $script:webviewPort = Get-Random -Minimum 24000 -Maximum 50000
         $gui = Start-LabProgram (Join-Path $install 'in-line.exe') @() 'gui-with-synthetic-write' $lab
         Wait-Lab { Get-ReadyMainWindow $gui.Id } 40 'original GUI renderer did not become ready'
         Use-SyntheticDatabase 'verify' 16
@@ -792,11 +835,15 @@ try {
         $window.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern).SetWindowVisualState([Windows.Automation.WindowVisualState]::Maximized)
         Describe-ProductControls (Get-ProductWindow $gui.Id) 'gui-write-before-row'
         Wait-Lab { Find-LabControl (Get-ProductWindow $gui.Id) ([Windows.Automation.ControlType]::DataItem) '^F5 合成事项$' } 15 'synthetic task was not displayed as an actual native table cell'
-        Invoke-IsolatedWebView 'open-written-task'
-        Wait-Lab { Find-LabControl (Get-ProductWindow $gui.Id) ([Windows.Automation.ControlType]::Button) '^编辑$' } 10 'task detail edit control missing'
-        Invoke-IsolatedWebView 'open-edit'
-        Wait-Lab { Find-LabControl (Get-ProductWindow $gui.Id) ([Windows.Automation.ControlType]::Button) '^保存修改$' } 10 'actual edit form did not become ready'
-        Invoke-IsolatedWebView 'set-title'
+        Click-InstalledGui $gui.Id '^F5 合成事项$' 'DataItem'
+        Click-InstalledGui $gui.Id '^编辑$'
+        $field = Get-WebControl $gui.Id '^(一句话说明|事项标题)' 'Edit'
+        Focus-VerifiedProduct $gui.Id
+        $field.SetFocus()
+        $value = $null
+        Assert-Lab ($field.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern,[ref]$value) -and !$value.Current.IsReadOnly) 'title input supports the real WebView Value pattern'
+        $value.SetValue('原生合成写事务 0422')
+        Assert-Lab ($value.Current.Value -ceq '原生合成写事务 0422') 'actual GUI editor carries the unique task write value'
         $targets = @($gui)
         $attempt = Run-Wizard $candidate 'real GUI write overlaps maintenance authorization' install yes
         node (Join-Path $PSScriptRoot 'f5-r1-gui-write.mjs') verify $database
@@ -811,25 +858,24 @@ try {
         return
     }
     if ($Scenario -eq 'gui-retry') {
-        $script:webviewPort = Get-Random -Minimum 24000 -Maximum 50000
         $gui = Start-LabProgram (Join-Path $install 'in-line.exe') @() 'gui-with-open-form' $lab
         Wait-Lab { Get-ReadyMainWindow $gui.Id } 40 'original GUI renderer did not become ready'
         Use-SyntheticDatabase 'seed' 16
         $grant = Seed-SyntheticAuthorization
         $window = Get-ReadyMainWindow $gui.Id
         $window.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern).SetWindowVisualState([Windows.Automation.WindowVisualState]::Maximized)
-        Invoke-IsolatedWebView 'open-form'
-        Invoke-IsolatedWebView 'has-form'
+        Click-InstalledGui $gui.Id '^新增取号'
+        $field = Get-WebControl $gui.Id '^(一句话说明|事项标题)' 'Edit'
         Describe-ProductControls (Get-ProductWindow $gui.Id) 'gui-retry-after-new'
-        Wait-Lab { Find-LabControl (Get-ProductWindow $gui.Id) ([Windows.Automation.ControlType]::Button) '保存并取号' } 10 'actual task form did not become visible'
+        Assert-Lab ($null -ne $field) 'the actual task form has its title control'
         $targets = @($gui)
         $upgrade = Run-Wizard $candidate 'GUI refuses to close an open task form' install yes -BeforeRetry {
             param($count,$receipts)
             Assert-RetryPreflight $oldPrograms
             Assert-Lab ($count -eq 1 -and 'confirmation_unavailable' -in $receipts.reason -and !$gui.HasExited) 'open task form blocked cooperative exit and kept the same installer visible'
             $window = Get-ProductWindow $gui.Id
-            Assert-Lab ($null -ne (Find-LabControl $window ([Windows.Automation.ControlType]::Button) '保存并取号')) 'task form was preserved'
-            Invoke-IsolatedWebView 'close-form'
+            Assert-Lab ($null -ne (Get-WebControl $gui.Id '^(一句话说明|事项标题)' 'Edit')) 'task form was preserved'
+            Click-InstalledGui $gui.Id '^(取消|关闭)$'
             Exit-FromTray $gui
         }
         Assert-Lab ($upgrade.exitCode -eq 0 -and $upgrade.pauses.Count -eq 1 -and
