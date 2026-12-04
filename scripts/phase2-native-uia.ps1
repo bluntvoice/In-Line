@@ -115,11 +115,17 @@ function Invoke-Fixture([string]$action) {
     $raw = node "$PSScriptRoot/phase2-native-history.mjs" $action
     return ($raw | ConvertFrom-Json -Depth 40 -AsHashtable)
 }
-function Set-GuiText([string]$name, [string]$text, [switch]$Choose) {
+function Set-GuiText([string]$name, [string]$text, [switch]$Choose, [string]$CurrentValue) {
     $root = Get-ProductWindow $gui.Id
     $field = $root.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition) |
-        Where-Object { $_.Current.IsEnabled -and $_.Current.Name -match $name -and
-            $_.Current.ControlType.ProgrammaticName -in @('ControlType.Edit','ControlType.ComboBox') } |
+        Where-Object {
+            if (!$_.Current.IsEnabled -or $_.Current.Name -notmatch $name -or
+                $_.Current.ControlType.ProgrammaticName -notin @('ControlType.Edit','ControlType.ComboBox')) { return $false }
+            if (!$CurrentValue) { return $true }
+            $pattern = $null
+            $_.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern,[ref]$pattern) -and
+                $pattern.Current.Value -ceq $CurrentValue
+        } |
         Select-Object -First 1
     Assert-Lab ($null -ne $field) "found installed GUI field $name"
     Focus-VerifiedProduct $gui.Id
@@ -155,7 +161,7 @@ function Test-CurrentRounds {
         $current=$walker.GetParent($current)
     }
     Invoke-LabControl $edit
-    Set-GuiText '^$|处理备注' $revised
+    Set-GuiText '.*' $revised -CurrentValue $inputNote
     Click-InstalledGui $gui.Id '^保存$'
     Wait-Lab { (Get-Names -All) -contains $revised } 10 'actual GUI note edit was not saved'
     $edited = (Invoke-Fixture 'snapshot').rows | Where-Object id -eq $first.id | Select-Object -First 1
@@ -176,6 +182,61 @@ function Test-CurrentRounds {
     $result.editedNote=$edited
     Scroll-Detail
     $result.workScreenshot = Save-WizardSnapshot (Get-ProductWindow $gui.Id) '02-current-rounds'
+}
+function Read-GuiStatistics([string]$label) {
+    Click-InstalledGui $gui.Id '^统计中心$'
+    Click-InstalledGui $gui.Id '^本月$'
+    Wait-Lab { (Get-Names -All) -contains '处理事项总数' } 10 'Statistics did not populate'
+    $texts = @(Get-Names -All)
+    $position = [Array]::IndexOf($texts, '处理事项总数')
+    $summary = @($texts[$position..([Math]::Min($position + 17,$texts.Count - 1))])
+    Assert-Lab ($summary.Count -gt 1 -and $summary[1] -ceq '1') 'actual monthly statistics include the valid matter and exclude the voided matter'
+    $result[$label] = @{summary=$summary; screenshot=(Save-WizardSnapshot (Get-ProductWindow $gui.Id) $label)}
+    Click-InstalledGui $gui.Id '^待办队列'
+    return $summary
+}
+function Restore-FromCard([string]$filename) {
+    $entry=Get-WebControl $gui.Id ('^'+[regex]::Escape($filename)+'$') 'Text'
+    $walker=[Windows.Automation.TreeWalker]::ControlViewWalker
+    $restore=$null
+    for($level=0; $level -lt 5 -and $entry -and !$restore; $level++){
+        $buttons=@($entry.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition) |
+            Where-Object { $_.Current.Name -ceq '恢复数据' -and $_.Current.ControlType.ProgrammaticName -ceq 'ControlType.Button' })
+        if($buttons.Count -eq 1){$restore=$buttons[0]} else {$entry=$walker.GetParent($entry)}
+    }
+    Assert-Lab ($null -ne $restore) 'located the exact manual backup restore card'
+    Invoke-LabControl $restore
+    $script:backupConfirmation=$null
+    Wait-Lab {
+        foreach($window in (Window-List)){
+            if($window.Current.ProcessId -ne $gui.Id -or $window.Current.IsOffscreen){continue}
+            $controls=$window.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)
+            if(!@($controls | Where-Object { $_.Current.Name -match '将所选备份与当前数据合并' -and !$_.Current.IsOffscreen }).Count){continue}
+            $script:backupConfirmation=$controls | Where-Object {
+                $_.Current.ControlType.ProgrammaticName -ceq 'ControlType.Button' -and
+                $_.Current.Name -match '^(OK|确定|确认)$' -and !$_.Current.IsOffscreen
+            } | Select-Object -First 1
+            if($script:backupConfirmation){return $true}
+        }
+        return $false
+    } 12 'actual merge confirmation did not expose its affirmative control'
+    Invoke-LabControl $script:backupConfirmation
+    Wait-Lab { (Get-Names -All) -contains '备份数据已成功导入' } 22 'backup merge did not report success'
+}
+function Test-RepeatedRestore {
+    Click-InstalledGui $gui.Id '^软件设置$'
+    Click-InstalledGui $gui.Id '^立即备份$'
+    $folder=Join-Path (Split-Path -Parent $database) 'backups'
+    Wait-Lab { @(Get-ChildItem -LiteralPath $folder -File -Filter '*-manual.db').Count -eq 1 } 15 'manual app backup was not created'
+    $source=Get-ChildItem -LiteralPath $folder -File -Filter '*-manual.db'
+    $sourceHash=(Get-FileHash -LiteralPath $source.FullName).Hash
+    $databaseHash=(Invoke-Fixture 'snapshot').logHash
+    foreach($trial in 1..2){
+        Restore-FromCard $source.Name
+        Assert-Lab ((Invoke-Fixture 'snapshot').logHash -ceq $databaseHash -and
+            (Get-FileHash -LiteralPath $source.FullName).Hash -ceq $sourceHash) "native restore $trial preserved source and exact tagged log history"
+        $result["restore-$trial"] = Save-WizardSnapshot (Get-ProductWindow $gui.Id) "backup-restore-$trial"
+    }
 }
 function Test-FreshCreation {
     Click-InstalledGui $gui.Id '^新增取号'
@@ -236,7 +297,6 @@ try {
             $after = ConvertTo-Json -InputObject $result.after[$key] -Depth 25 -Compress
             Assert-Lab ($before -ceq $after) "migration and GUI read preserved $key"
         }
-        Test-CurrentRounds
     } else {
         Test-FreshCreation
     }
@@ -248,6 +308,18 @@ try {
     Install-Exact $proof.installer 'same-package-cover'
     $gui = Start-Application 'candidate-after-cover'
     Confirm-Notice $false '04-after-cover'
+    if ($proof.history) {
+        if ($env:HISTORY -eq 'v16') {
+            $statisticsBefore = @(Read-GuiStatistics 'statistics-before')
+            Select-Task $title $note
+            Select-Task $otherTitle '委托书已归档'
+            $statisticsAfter = @(Read-GuiStatistics 'statistics-after')
+            Assert-Lab (($statisticsBefore -join '|') -ceq ($statisticsAfter -join '|')) 'loading and switching timelines preserved the visible monthly statistics'
+        }
+        Select-Task $title $note
+        Test-CurrentRounds
+        if ($env:HISTORY -eq 'v15') { Test-RepeatedRestore }
+    }
     Exit-FromTray $gui
     $gui = $null
 } catch {

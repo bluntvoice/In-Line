@@ -249,7 +249,7 @@ function seedHistory(path = database, format = scenario) {
     insertQueue.run(taskId, '2026-12-01', 4, oldPeriod, oldPeriod, oldPeriod);
     insertQueue.run(taskId + 1, '2026-12-01', 5, oldPeriod, oldPeriod, oldPeriod);
     insertWork.run(taskId, 'processed', oldPeriod, '合同审查', 'manual', '已核对协议草案', oldPeriod, oldPeriod, null);
-    insertWork.run(taskId, 'processed', oldPeriod, '合同审查', 'manual', '误录办理，已作废', oldPeriod, oldPeriod, oldPeriod);
+    insertWork.run(taskId + 1, 'processed', oldPeriod, '证据复核', 'manual', '误录办理，已作废', oldPeriod, oldPeriod, oldPeriod);
     log('note', '委托书已归档', null, taskId + 1);
     if (format !== 'v16') {
       log('work', strings.work);
