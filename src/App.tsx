@@ -23,6 +23,7 @@ import TaskQuickActionDialog,{type QuickActionMode} from "./components/TaskQuick
 import SubtaskCreateDialog from "./components/SubtaskCreateDialog";
 import SubtaskProgressControl from "./components/SubtaskProgressControl";
 import TaskCompletionDialog from "./components/TaskCompletionDialog";
+import TimelineUpgradeNotice from "./components/TimelineUpgradeNotice";
 import SubtaskCompletionNotice from "./components/SubtaskCompletionNotice";
 import ColumnResizeHandle from "./components/ColumnResizeHandle";
 import { DeadlineFilterHeader,StructureFilterHeader,ValueFilterHeader } from "./components/TaskTableFilter";
@@ -317,6 +318,7 @@ export default function App(){
         </div>
       </>}
     </main>
+    <TimelineUpgradeNotice/>
     {editing!==undefined&&<TaskForm key={editing?.id??"new-task"} task={editing} masters={data.masters??emptyMasters} commonDepartments={frequentDepartments} commonContacts={frequentContacts} onClose={()=>setEditing(undefined)} onCompleteRequested={requestCompletion} onSaved={()=>{setEditing(undefined);void refresh();}}/>}
     {subtaskParent&&<SubtaskCreateDialog key={subtaskParent.id} parent={subtaskParent} masters={data.masters??emptyMasters} commonDepartments={frequentDepartments} commonContacts={frequentContacts} onClose={()=>setSubtaskParent(null)} onSaved={task=>{setSubtaskParent(null);setRelationRefreshKey(current=>current+1);toast(`子任务已创建：${displayTicket(task)}`);void refresh();}}/>}
     {quickAction&&<TaskQuickActionDialog task={quickAction.task} mode={quickAction.mode} onClose={()=>setQuickAction(null)} onCompleteRequested={requestCompletion} onSaved={()=>{toast(quickAction.mode==="status"?"事项状态已更新":quickAction.task.isUrgent?"已取消加急":"事项已设为加急");setQuickAction(null);void refresh();}}/>}

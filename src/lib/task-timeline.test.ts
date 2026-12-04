@@ -9,13 +9,44 @@ const makeLog = (id: number, logType: string, content: string, operationId?: str
 });
 
 describe("task timeline", () => {
+  it("shows reentry and a voided old number separately while hiding a proven processing exit", () => {
+    const logs = [
+      makeLog(8, "queue", "重新加入 2026-12-01 队列：04", "requeue"),
+      makeLog(7, "queue_number_voided", "2026-11-25-08 已作废，永久不回收（重新加入今日队列）", "requeue"),
+      makeLog(6, "work", "已记录本轮处理，事项进入暂缓队列", "handled"),
+      makeLog(5, "queue", "退出 2026-12-01 队列：04（本轮已处理）", "handled"),
+      makeLog(4, "note", "已发出补正通知", "handled"),
+      makeLog(3, "work", "已记录本轮处理，事项进入暂缓队列"),
+      makeLog(2, "queue", "退出 2026-12-01 队列：04（本轮已处理）"),
+    ];
+    const source = structuredClone(logs);
+    const rows = taskTimelineEntries(logs);
+    expect(rows.map(row => row.log.id)).toEqual([8, 7, 6, 4, 3, 2]);
+    expect(rows.slice(0, 2).map(row => row.text)).toEqual([logs[0].content, logs[1].content]);
+    expect(logs).toEqual(source);
+  });
+
+  it("keeps distinct outcomes and different queue numbers inside the same tagged group", () => {
+    const logs = [
+      makeLog(9, "work", "本轮已完成，事项整体结束", "mixed"),
+      makeLog(8, "queue", "退出 2026-11-25 队列：04（本轮已完成）", "mixed"),
+      makeLog(7, "work", "已记录本轮处理，事项进入暂缓队列", "mixed"),
+      makeLog(6, "queue", "退出 2026-12-01 队列：04（本轮已处理）", "mixed"),
+      makeLog(5, "status", "状态变更为：completed", "mixed"),
+      makeLog(4, "queue", "重新开启并加入 2026-12-01 队列：05（收到补正材料）", "mixed"),
+    ];
+    const rows = taskTimelineEntries(logs);
+    expect(rows.map(row => row.log.id)).toEqual([9, 8, 7, 6, 5, 4]);
+    expect(rows.at(-1)?.text).toBe(logs.at(-1)?.content);
+  });
+
   it("groups only matching operations, preserving notes, audit and same-time legacy rows", () => {
     const logs = [
-      makeLog(10, "work", "本轮已处理，移入暂缓事项", "operation-2"),
+      makeLog(10, "work", "已记录本轮处理，事项进入暂缓队列", "operation-2"),
       makeLog(9, "note", "保留 pending 原文", "operation-2"),
-      makeLog(8, "work", "本轮已处理，移入暂缓事项", "operation-1"),
-      makeLog(7, "queue", "退出 2026-11-24 队列：11", "operation-2"),
-      makeLog(6, "queue", "退出 2026-11-24 队列：10", "operation-1"),
+      makeLog(8, "work", "已记录本轮处理，事项进入暂缓队列", "operation-1"),
+      makeLog(7, "queue", "退出 2026-11-24 队列：11（本轮已处理）", "operation-2"),
+      makeLog(6, "queue", "退出 2026-11-24 队列：10（本轮已处理）", "operation-1"),
       makeLog(5, "audit", "作废一条结构化处理活动", "operation-1"),
       makeLog(4, "status", "状态变更为：processed"),
       makeLog(3, "queue", "退出 2026-11-24 队列：09"),
@@ -38,17 +69,17 @@ describe("task timeline", () => {
     const restoredQueue = makeLog(5, "queue", "重新加入 2026-11-24 队列：08（从回收站恢复）", "restore");
     const rows = taskTimelineEntries([queued, opened, restored, restoredQueue]);
     expect(rows.map(row => row.text)).toEqual([
-      "重新加入待办队列：10", "重新开启并加入待办队列：09", "已从回收站恢复，加入待办队列：08"
+      "重新加入待办队列：10（继续办理）", "重新开启并加入待办队列：09", "已从回收站恢复，加入待办队列：08"
     ]);
     expect(rows.map(row => row.log.id)).toEqual([8, 7, 6]);
   });
 
   it("selects the actual business outcome for grouped status, completion and subtask creation", () => {
     const rows = taskTimelineEntries([
-      makeLog(7, "queue", "退出 2026-11-24 队列：11", "waiting"),
+      makeLog(7, "queue", "退出 2026-11-24 队列：11（状态变更为 waiting_materials）", "waiting"),
       makeLog(6, "status", "状态变更为：waiting_materials", "waiting"),
       makeLog(5, "work", "本轮已完成，事项整体结束", "completed"),
-      makeLog(4, "queue", "退出 2026-11-24 队列：10", "completed"),
+      makeLog(4, "queue", "退出 2026-11-24 队列：10（本轮已完成）", "completed"),
       makeLog(3, "relation", "设置所属任务：甲", "child"),
       makeLog(2, "created", "创建子任务并取号：20261124-10", "child")
     ]);
@@ -60,14 +91,22 @@ describe("task timeline", () => {
   it("keeps unknown and malformed rows independent and supports projected v1 groups", () => {
     const old = "timeline:v1:0123456789abcdef0123456789abcdef:91";
     const rows = taskTimelineEntries([
-      {...makeLog(5, "work", "办理"), operationId: old},
+      {...makeLog(7, "work", "已记录本轮处理，事项进入暂缓队列"), operationId: old},
+      {...makeLog(6, "queue", "退出 2026-11-24 队列：11（本轮已处理）"), operationId: old},
       {...makeLog(4, "future_unknown", "pending"), operationId: old},
-      {...makeLog(3, "queue", "退出队列"), operationId: old},
       {...makeLog(2, "queue", "原始历史"), operationId: "timeline:v2:bad:1"},
     ]);
-    expect(rows.map(row => row.log.id)).toEqual([5, 4, 2]);
-    expect(rows[0].text).toBe("办理");
+    expect(rows.map(row => row.log.id)).toEqual([7, 4, 2]);
+    expect(rows[0].text).toBe("已记录本轮处理，事项进入暂缓队列");
     expect(rows[1].text).toBe("pending");
     expect(rows[2].text).toBe("原始历史");
+  });
+
+  it("keeps an exit whose reason cannot be tied to the tagged work", () => {
+    const logs = [
+      makeLog(2, "work", "已记录本轮处理，事项进入暂缓队列", "handled"),
+      makeLog(1, "queue", "退出 2026-12-01 队列：04（修改加入日期）", "handled"),
+    ];
+    expect(taskTimelineEntries(logs).map(row => row.log.id)).toEqual([2, 1]);
   });
 });

@@ -356,6 +356,10 @@ fn bootstrap(db: State<Database>) -> Result<BootstrapData, String> {
     db.bootstrap()
 }
 #[tauri::command]
+async fn needs_timeline_upgrade_notice(db: State<'_, Database>) -> Result<bool, String> {
+    db.needs_timeline_upgrade_notice()
+}
+#[tauri::command]
 fn list_tasks(db: State<Database>, view: TaskView) -> Result<Vec<LegalTask>, String> {
     db.list_tasks(view)
 }
@@ -1791,6 +1795,7 @@ pub fn run() {
         })
         .invoke_handler(with_maintenance_gate(tauri::generate_handler![
             bootstrap,
+            needs_timeline_upgrade_notice,
             list_tasks,
             save_task,
             contact_association_ui::contact_association_enabled,

@@ -15,35 +15,73 @@ export function timelineLogText(log: TaskLog) {
   return automaticTypes.has(log.logType) ? localizeStatusText(log.content) : log.content;
 }
 
-function operationText(records: TaskLog[]) {
-  const find = (kind: string) => records.find(log => log.logType === kind)?.content;
-  const queue = records.find(log => log.logType === "queue")?.content ?? "";
-  const arrival = /^(重新加入|重新开启并加入) \d{4}-\d{2}-\d{2} 队列：(\d+)(?:（|$)/.exec(queue);
+const primaryTypes = new Set(["work", "status", "restored", "created", "archived", "deleted", "merged"]);
+const arrivalPattern = /^(重新加入|重新开启并加入) \d{4}-\d{2}-\d{2} 队列：(\d+)(（[\s\S]*）)?$/;
+const exitPattern = /^退出 \d{4}-\d{2}-\d{2} 队列：\d+（([^）]+)）$/;
 
-  if (find("restored") && arrival) return `已从回收站恢复，加入待办队列：${arrival[2]}`;
-  const merged = find("merged");
-  if (merged) return merged.replace(/，相关办理记录与历史记录已并入$/, "");
-  const created = find("created");
-  if (created) return [created, find("relation")].filter(Boolean).join("；");
-  const work = find("work");
-  if (work) return localizeStatusText(work);
-  if (arrival) return `${arrival[1]}待办队列：${arrival[2]}`;
-  const status = find("status")?.match(/^状态变更为：([a-z_]+)$/)?.[1];
-  if (status) {
-    const label = localizeStatusText(status);
-    const moved = queue.startsWith("退出 ") && isDeferredStatus(status as TaskStatus);
-    return moved ? `${label}，移入暂缓事项` : `状态改为${label}`;
+function queueExitMatches(primary: TaskLog, reason: string) {
+  switch (primary.logType) {
+    case "work":
+      if (primary.content === "已记录本轮处理，事项进入暂缓队列") return reason === "本轮已处理";
+      if (primary.content === "本轮已完成，事项整体结束") {
+        return reason === "本轮已完成" || reason === "随所属任务一并完成";
+      }
+      return /^记录本次处理：[a-z_]+$/.test(primary.content) && reason === "记录本次处理并同步状态";
+    case "archived":
+      return primary.content === "事项已归档" && ["事项归档", "随所属任务一并归档"].includes(reason);
+    case "deleted":
+      return primary.content === "事项已移入回收站" && ["事项移入回收站", "随所属任务移入回收站"].includes(reason);
+    default:
+      return false;
   }
-  const primary = records.find(log => ["archived", "deleted", "updated"].includes(log.logType));
-  return timelineLogText(primary ?? records[0]);
+}
+
+function projectOperation(records: TaskLog[], projection: Map<TaskLog, string | null>) {
+  const queueRecords = records.filter(log => log.logType === "queue");
+  const primaryRecords = records.filter(log => primaryTypes.has(log.logType));
+  if (queueRecords.length > 1 || primaryRecords.length > 1) return;
+
+  const [primary] = primaryRecords;
+  const [queue] = queueRecords;
+  const [arrival, arrivalAction, number, reason = ""] = queue?.content.match(arrivalPattern) ?? [];
+  const exitReason = queue?.content.match(exitPattern)?.[1];
+  const hasVoidedNumber = records.some(log => log.logType === "queue_number_voided");
+  const combine = (first: TaskLog, second: TaskLog, text: string) => {
+    const ordered = records.indexOf(first) < records.indexOf(second) ? [first, second] : [second, first];
+    projection.set(ordered[0], text);
+    projection.set(ordered[1], null);
+  };
+
+  if (primary?.logType === "created" && /^创建子任务(?:并取号|（未加入今日队列）)：/.test(primary.content)) {
+    const relations = records.filter(log => log.logType === "relation");
+    if (relations.length === 1 && relations[0].content.startsWith("设置所属任务：")) {
+      combine(primary, relations[0], `${primary.content}；${relations[0].content}`);
+    }
+  } else if (primary?.logType === "restored" && primary.content === "事项已恢复并加入今日队列" &&
+    arrival && reason === "（从回收站恢复）" && !hasVoidedNumber) {
+    combine(primary, queue, `已从回收站恢复，加入待办队列：${number}`);
+  } else if (primary?.logType === "status") {
+    const status = primary.content.match(/^状态变更为：([a-z_]+)$/)?.[1];
+    if (!status) return;
+    const label = localizeStatusText(status);
+    if (exitReason === `状态变更为 ${status}` && isDeferredStatus(status as TaskStatus) && !hasVoidedNumber) {
+      combine(primary, queue, `${label}，移入暂缓事项`);
+    } else if (label !== status) {
+      projection.set(primary, `状态改为${label}`);
+    }
+  } else if (primary && exitReason && !hasVoidedNumber && queueExitMatches(primary, exitReason)) {
+    combine(primary, queue, timelineLogText(primary));
+  } else if (!primary && arrival && !hasVoidedNumber) {
+    projection.set(queue, `${arrivalAction}待办队列：${number}${reason}`);
+  } else if (primary?.logType === "merged") {
+    projection.set(primary, timelineLogText(primary).replace(/，相关办理记录与历史记录已并入$/, ""));
+  }
 }
 
 export function taskTimelineEntries(logs: TaskLog[]): TimelineEntry[] {
-  const entries: { log: TaskLog; records: TaskLog[] }[] = [];
   const operations = new Map<string, TaskLog[]>();
   for (const log of logs) {
     if (!log.operationId || !operationPattern.test(log.operationId) || !automaticTypes.has(log.logType)) {
-      entries.push({ log, records: [] });
       continue;
     }
 
@@ -51,15 +89,13 @@ export function taskTimelineEntries(logs: TaskLog[]): TimelineEntry[] {
     const existing = operations.get(key);
     if (existing) {
       existing.push(log);
-    } else {
-      const records = [log];
-      operations.set(key, records);
-      entries.push({ log, records });
-    }
+    } else operations.set(key, [log]);
   }
 
-  return entries.map(({ log, records }) => ({
-    log,
-    text: records.length ? operationText(records) : timelineLogText(log)
-  }));
+  const projection = new Map<TaskLog, string | null>();
+  for (const records of operations.values()) projectOperation(records, projection);
+  return logs.flatMap(log => {
+    const text = projection.get(log);
+    return text === null ? [] : [{ log, text: text ?? timelineLogText(log) }];
+  });
 }

@@ -46,6 +46,42 @@ fn enqueue(id: i64) -> QueueInput {
 }
 
 #[test]
+fn upgrade_notice_only_detects_unlinked_history_in_an_existing_database() {
+    let root = fixture("upgrade-notice");
+    let fresh = Database::open_root(root.clone()).unwrap();
+    assert!(!fresh.needs_timeline_upgrade_notice().unwrap());
+    let task = fresh.save_task(sample("核对补正材料")).unwrap();
+    raw_log(&fresh, task.id, "note", "补正材料已收到", None);
+    raw_log(
+        &fresh,
+        task.id,
+        "timeline:v1:0123456789abcdef0123456789abcdef:1:work",
+        "本轮已完成，事项整体结束",
+        None,
+    );
+    raw_log(
+        &fresh,
+        task.id,
+        "queue",
+        "退出 2026-12-01 队列：04（本轮已完成）",
+        Some("timeline:v2:abcdef0123456789abcdef0123456789:1"),
+    );
+    drop(fresh);
+    let existing = Database::open_root(root.clone()).unwrap();
+    assert!(!existing.needs_timeline_upgrade_notice().unwrap());
+    raw_log(
+        &existing,
+        task.id,
+        "timeline:v1:broken:queue",
+        "退出 2026-12-01 队列：04（本轮已完成）",
+        None,
+    );
+    let before = existing.mcp_basis().unwrap().commit_sequence;
+    assert!(existing.needs_timeline_upgrade_notice().unwrap());
+    assert_eq!(existing.mcp_basis().unwrap().commit_sequence, before);
+}
+
+#[test]
 fn timeline_operations_keep_repeated_actions_notes_and_audit_independent() {
     let _clock = TestClock::at("2026-10-02T10:00:00+08:00");
     let root = fixture("operations");

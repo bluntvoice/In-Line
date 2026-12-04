@@ -388,3 +388,5 @@ html[data-ui-font] body,html[data-ui-font] body :not(svg):not(svg *):not([data-s
 .mcp-connect-dialog>.modal-header>.icon-button,.mcp-content-dialog>header>.icon-button{flex-shrink:0}
 .mcp-content-dialog>footer{flex-wrap:wrap;gap:10px}
 @media(max-width:600px){.mcp-client-list li>div{flex-basis:100%}.mcp-content-help>div{grid-template-columns:1fr;gap:3px}}
+.timeline-upgrade-notice{padding:0;border:1px solid #d7e0ea;color:inherit}
+.timeline-upgrade-notice::backdrop{background:#102a5659}

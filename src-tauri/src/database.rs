@@ -65,6 +65,7 @@ pub struct Database {
     fail_mcp_verification: Arc<std::sync::atomic::AtomicBool>,
     backup_dir: PathBuf,
     connection: Arc<Mutex<Option<Connection>>>,
+    existed_at_startup: bool,
 }
 
 impl Database {
@@ -124,6 +125,7 @@ impl Database {
         Ok(Self {
             backup_dir,
             connection: Arc::new(Mutex::new(Some(connection))),
+            existed_at_startup: existed,
             #[cfg(test)]
             fail_mcp_verification: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
@@ -157,6 +159,7 @@ impl Database {
         Ok(Self {
             backup_dir,
             connection: Arc::new(Mutex::new(Some(connection))),
+            existed_at_startup: false,
             #[cfg(test)]
             fail_mcp_verification: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
@@ -178,6 +181,7 @@ impl Database {
         Ok(Self {
             backup_dir,
             connection: Arc::new(Mutex::new(Some(connection))),
+            existed_at_startup: false,
             #[cfg(test)]
             fail_mcp_verification: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
@@ -2625,6 +2629,13 @@ fn bump_master_use(connection: &Connection, kind: &str, name: &str) -> Result<()
 }
 
 impl Database {
+    pub(crate) fn needs_timeline_upgrade_notice(&self) -> Result<bool, String> {
+        if !self.existed_at_startup {
+            return Ok(false);
+        }
+        self.with_conn(timeline::has_unlinked_history)
+    }
+
     pub fn get_logs(&self, task_id: i64) -> Result<Vec<TaskLog>, String> {
         self.with_conn(|connection| {
             let mut statement=connection.prepare("SELECT id,task_id,log_type,content,created_at,operation_id FROM task_logs WHERE task_id=? ORDER BY created_at DESC,id DESC").map_err(display_error)?;

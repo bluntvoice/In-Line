@@ -29,6 +29,7 @@ const withTimeout=<T>(request:Promise<T>,label:string,timeoutMs=12000)=>new Prom
 
 export const api={
   bootstrap:()=>withTimeout(invoke<BootstrapData>("bootstrap"),"队列初始化"),
+  needsTimelineUpgradeNotice:()=>invoke<boolean>("needs_timeline_upgrade_notice"),
   listSystemFonts:()=>invoke<import("./types").SystemFont[]>("list_system_fonts"),
   getUIFontSelection:()=>invoke<import("./types").UiFontSelection>("get_ui_font_selection"),
   getUIScale:()=>invoke<string>("get_ui_scale"),

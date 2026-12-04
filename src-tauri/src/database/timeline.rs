@@ -151,6 +151,32 @@ pub(super) fn visible_log<'a>(raw: &'a str, stored: Option<&str>) -> (&'a str, O
     (kind, None)
 }
 
+pub(super) fn has_unlinked_history(connection: &Connection) -> Result<bool, String> {
+    let mut statement = connection
+        .prepare(
+            "SELECT log_type, operation_id FROM task_logs
+             WHERE log_type IN ('status', 'queue', 'work', 'queue_number_voided')
+                OR log_type GLOB 'timeline:v1:*'",
+        )
+        .map_err(display_error)?;
+    let mut rows = statement.query([]).map_err(display_error)?;
+    while let Some(row) = rows.next().map_err(display_error)? {
+        let raw: String = row.get(0).map_err(display_error)?;
+        let stored: Option<String> = row.get(1).map_err(display_error)?;
+        let (kind, associated) = visible_log(&raw, stored.as_deref());
+        let kind = kind
+            .strip_prefix(LEGACY_PREFIX)
+            .and_then(|tagged| tagged.rsplit_once(':').map(|(_, suffix)| suffix))
+            .unwrap_or(kind);
+        if associated.is_none()
+            && matches!(kind, "status" | "queue" | "work" | "queue_number_voided")
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(super) fn mcp_type(raw: &str) -> (&str, bool) {
     if let Some((kind, _)) = legacy_type(raw) {
         return (kind, kind.contains("relation") || kind.contains("merge"));
