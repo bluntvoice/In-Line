@@ -165,10 +165,22 @@ namespace InLine.Installer {
     var files=new List<string>(); foreach(string name in Names) if(File.Exists(Path.Combine(root,name))) files.Add(Path.Combine(root,name));
     if(files.Count==0) return holders;
     error=RmRegisterResources(session,(uint)files.Count,files.ToArray(),0,IntPtr.Zero,0,IntPtr.Zero);
-    Require(error==0,"File-holder registration failed."); uint needed,count=0,reason=0;
-    error=RmGetList(session,out needed,ref count,null,ref reason);
-    if(error==0) return holders; Require(error==234 && needed<=1024,"File-holder list unavailable.");
-    var list=new ProcessInfo[needed]; count=needed; error=RmGetList(session,out needed,ref count,list,ref reason);
+    Require(error==0,"File-holder registration failed.");
+    const int ErrorMoreData=234, MaximumHolders=1024, MaximumQueries=4;
+    uint needed,count=0,reason=0;
+    ProcessInfo[] list=null;
+    // Restart Manager can discover another holder between sizing and filling the buffer.
+    for(int query=0;query<MaximumQueries;query++) {
+     uint capacity=list==null?0u:(uint)list.Length;
+     count=capacity;
+     error=RmGetList(session,out needed,ref count,list,ref reason);
+     if(error==0) {
+      Require(count<=capacity,"File-holder list exceeds its verified buffer.");
+      break;
+     }
+     Require(error==ErrorMoreData&&needed>capacity&&needed<=MaximumHolders,"File-holder list unavailable.");
+     if(query+1<MaximumQueries) list=new ProcessInfo[needed];
+    }
     Require(error==0,"File-holder list changed; retry after safely closing the application.");
     for(int i=0;i<count;i++) {
      if(list[i].Process.Pid==(uint)Process.GetCurrentProcess().Id) continue;
