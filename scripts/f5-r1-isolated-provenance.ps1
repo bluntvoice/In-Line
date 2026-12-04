@@ -86,3 +86,11 @@ if ($original.Count -ne 1 -or (Get-FileHash -LiteralPath $original[0].FullName).
     throw 'Original F5 installation witness digest mismatch.'
 }
 Copy-Item -LiteralPath $original[0].FullName -Destination (Join-Path $Destination 'baseline-f5.exe')
+
+$originalManifests = @(Get-ChildItem -LiteralPath $witness -Recurse -File -Filter 'installer-payload.json')
+if ($originalManifests.Count -ne 1) { throw 'Original F5 payload manifest missing.' }
+$f5 = Get-Content -Raw -Encoding utf8 -LiteralPath $originalManifests[0].FullName | ConvertFrom-Json
+if (!$f5.nsisPayloadMatched -or $f5.build.exactCommit -cne '1fce0801086753ba01a8c2fed2da79c42a0d9f45' -or $f5.records.Count -ne 3) {
+    throw 'Original F5 payload manifest is inconsistent.'
+}
+Copy-Item -LiteralPath $originalManifests[0].FullName -Destination (Join-Path $Destination 'baseline-f5-payload.json')
