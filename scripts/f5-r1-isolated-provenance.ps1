@@ -42,7 +42,7 @@ if ($driver -cne $ProductCommit) {
     $driverChanges = @(git diff --name-only --no-renames $ProductCommit $driver)
     if ($LASTEXITCODE -or @($driverChanges | Where-Object { $_ -cnotin @(
         '.github/workflows/native-nsis-acceptance.yml','scripts/test-f5-native-nsis.ps1',
-        'scripts/f5-r1-isolated-provenance.ps1','scripts/f5-r1-gui-write.mjs') }).Count -ne 0) {
+        'scripts/f5-r1-isolated-provenance.ps1','scripts/f5-r1-gui-write.mjs','scripts/f5-r1-webview-probe.mjs') }).Count -ne 0) {
         throw 'The driver includes changes beyond the isolated verification scripts.'
     }
 }

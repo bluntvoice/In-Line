@@ -78,6 +78,9 @@ function Start-LabProgram([string]$Path, [string[]]$Arguments, [string]$Tag, [st
         $info.Environment['IN_LINE_MCP_CLIENT_ID'] = $Grant.clientId
         $info.Environment['IN_LINE_MCP_TOKEN'] = $Grant.token
     }
+    if ($Tag -in @('gui-with-open-form','gui-with-synthetic-write')) {
+        $info.Environment['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS'] = "--remote-debugging-port=$script:webviewPort --remote-debugging-address=127.0.0.1"
+    }
     foreach ($argument in $Arguments) { $info.ArgumentList.Add($argument) }
     if ($Tag -in @('mcp','cli-input','gui-write-observer')) {
         $info.CreateNoWindow = $true
@@ -139,18 +142,10 @@ function Invoke-LabControl($Control) {
     Assert-Lab ($Control -and $Control.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$invoke)) 'expected visible control exposes a native invoke action'
     $invoke.Invoke()
 }
-function Click-WebViewControl($Window,$Control) {
-    Assert-Lab ($null -ne $Window -and $null -ne $Control) 'the expected WebView control is present'
-    [void][F5WizardNative]::SetForegroundWindow([IntPtr]$Window.Current.NativeWindowHandle)
-    $point = [Windows.Point]::new(0,0)
-    if (!$Control.TryGetClickablePoint([ref]$point)) {
-        $bounds = $Control.Current.BoundingRectangle
-        Assert-Lab ($bounds.Width -gt 0 -and $bounds.Height -gt 0 -and !$Control.Current.IsOffscreen) 'WebView control bounds are visible'
-        $point = [Windows.Point]::new($bounds.X+$bounds.Width/2,$bounds.Y+$bounds.Height/2)
-    }
-    Assert-Lab ([F5WizardNative]::SetCursorPos([int]$point.X,[int]$point.Y)) 'pointed to the actual WebView control'
-    [F5WizardNative]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
-    [F5WizardNative]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
+function Invoke-IsolatedWebView([string]$Action) {
+    $out = node (Join-Path $PSScriptRoot 'f5-r1-webview-probe.mjs') $script:webviewPort $Action
+    if ($LASTEXITCODE -ne 0) { throw "Installed WebView action failed: $Action ($out)" }
+    Assert-Lab (($out | ConvertFrom-Json).output -eq $true) "installed WebView executed $Action"
 }
 function Describe-ProductControls($Window,[string]$Label) {
     if (!$Window) { return }
@@ -341,7 +336,7 @@ function Run-Wizard([string]$Exe, [string]$Label, [string]$Mode, [string]$Consen
                                     $observer = Start-LabProgram $node @((Join-Path $PSScriptRoot 'f5-r1-gui-write.mjs'), 'observe', $database, $sampleFile) 'gui-write-observer' $lab
                                     Wait-Lab { Test-Path -LiteralPath "$sampleFile.ready" } 5 'SQLite writer observer did not become ready'
                                     Assert-Lab (!(Test-Path -LiteralPath $sampleFile)) 'database writer was idle immediately before the GUI Save action'
-                                    Click-WebViewControl (Get-ProductWindow $targets[0].Id) $script:guiWriteSave
+                                    Invoke-IsolatedWebView 'submit-edit'
                                     Wait-Lab { Test-Path -LiteralPath $sampleFile } 10 'the actual GUI write did not acquire a SQLite writer lock'
                                     $action.guiWriteConsentAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
                                 }
@@ -787,6 +782,7 @@ try {
     }
     if ($Scenario -eq 'gui-write') {
         Use-SyntheticDatabase 'seed-v8' 8
+        $script:webviewPort = Get-Random -Minimum 24000 -Maximum 50000
         $gui = Start-LabProgram (Join-Path $install 'in-line.exe') @() 'gui-with-synthetic-write' $lab
         Wait-Lab { Get-ReadyMainWindow $gui.Id } 40 'original GUI renderer did not become ready'
         Use-SyntheticDatabase 'verify' 16
@@ -794,24 +790,13 @@ try {
         Assert-Lab ($LASTEXITCODE -eq 0) 'isolated database now has the uniquely marked GUI write witness'
         $window = Get-ReadyMainWindow $gui.Id
         $window.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern).SetWindowVisualState([Windows.Automation.WindowVisualState]::Maximized)
-        Click-WebViewControl $window (Find-LabControl $window ([Windows.Automation.ControlType]::Button) '^待办队列')
         Describe-ProductControls (Get-ProductWindow $gui.Id) 'gui-write-before-row'
-        Wait-Lab { Find-LabControl (Get-ProductWindow $gui.Id) ([Windows.Automation.ControlType]::Text) '^F5 合成事项$' } 15 'synthetic task was not displayed'
-        $taskRow = Find-LabControl $window ([Windows.Automation.ControlType]::Text) '^F5 合成事项$'
-        $point = [Windows.Point]::new(0,0)
-        Assert-Lab ($taskRow.TryGetClickablePoint([ref]$point) -and [F5WizardNative]::SetCursorPos([int]$point.X,[int]$point.Y)) 'verified the unique task row on the hosted desktop'
-        [F5WizardNative]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
-        [F5WizardNative]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
+        Wait-Lab { Find-LabControl (Get-ProductWindow $gui.Id) ([Windows.Automation.ControlType]::DataItem) '^F5 合成事项$' } 15 'synthetic task was not displayed as an actual native table cell'
+        Invoke-IsolatedWebView 'open-written-task'
         Wait-Lab { Find-LabControl (Get-ProductWindow $gui.Id) ([Windows.Automation.ControlType]::Button) '^编辑$' } 10 'task detail edit control missing'
-        $window = Get-ProductWindow $gui.Id
-        Click-WebViewControl $window (Find-LabControl $window ([Windows.Automation.ControlType]::Button) '^编辑$')
+        Invoke-IsolatedWebView 'open-edit'
         Wait-Lab { Find-LabControl (Get-ProductWindow $gui.Id) ([Windows.Automation.ControlType]::Button) '^保存修改$' } 10 'actual edit form did not become ready'
-        $window = Get-ProductWindow $gui.Id
-        $field = Find-LabControl $window ([Windows.Automation.ControlType]::Edit) '^事项标题'
-        $value = $null
-        Assert-Lab ($field -and $field.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern,[ref]$value)) 'title control is a writable native field'
-        $value.SetValue('原生合成写事务 0422')
-        $script:guiWriteSave = Find-LabControl $window ([Windows.Automation.ControlType]::Button) '^保存修改$'
+        Invoke-IsolatedWebView 'set-title'
         $targets = @($gui)
         $attempt = Run-Wizard $candidate 'real GUI write overlaps maintenance authorization' install yes
         node (Join-Path $PSScriptRoot 'f5-r1-gui-write.mjs') verify $database
@@ -826,13 +811,15 @@ try {
         return
     }
     if ($Scenario -eq 'gui-retry') {
+        $script:webviewPort = Get-Random -Minimum 24000 -Maximum 50000
         $gui = Start-LabProgram (Join-Path $install 'in-line.exe') @() 'gui-with-open-form' $lab
         Wait-Lab { Get-ReadyMainWindow $gui.Id } 40 'original GUI renderer did not become ready'
         Use-SyntheticDatabase 'seed' 16
         $grant = Seed-SyntheticAuthorization
         $window = Get-ReadyMainWindow $gui.Id
         $window.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern).SetWindowVisualState([Windows.Automation.WindowVisualState]::Maximized)
-        Click-WebViewControl $window (Find-LabControl $window ([Windows.Automation.ControlType]::Button) '^新增取号')
+        Invoke-IsolatedWebView 'open-form'
+        Invoke-IsolatedWebView 'has-form'
         Describe-ProductControls (Get-ProductWindow $gui.Id) 'gui-retry-after-new'
         Wait-Lab { Find-LabControl (Get-ProductWindow $gui.Id) ([Windows.Automation.ControlType]::Button) '保存并取号' } 10 'actual task form did not become visible'
         $targets = @($gui)
@@ -842,7 +829,7 @@ try {
             Assert-Lab ($count -eq 1 -and 'confirmation_unavailable' -in $receipts.reason -and !$gui.HasExited) 'open task form blocked cooperative exit and kept the same installer visible'
             $window = Get-ProductWindow $gui.Id
             Assert-Lab ($null -ne (Find-LabControl $window ([Windows.Automation.ControlType]::Button) '保存并取号')) 'task form was preserved'
-            Click-WebViewControl $window (Find-LabControl $window ([Windows.Automation.ControlType]::Button) '^取消$')
+            Invoke-IsolatedWebView 'close-form'
             Exit-FromTray $gui
         }
         Assert-Lab ($upgrade.exitCode -eq 0 -and $upgrade.pauses.Count -eq 1 -and
@@ -903,9 +890,9 @@ try {
             try {
                 $section = [Security.AccessControl.AccessControlSections]::Access
                 $original = $registrationAcl.GetSecurityDescriptorSddlForm($section)
-                $restore = [Security.AccessControl.RegistrySecurity]::new()
-                $restore.SetSecurityDescriptorSddlForm($original,$section)
-                [Microsoft.Win32.RegistryAclExtensions]::SetAccessControl($key,$restore)
+                $applied = [Microsoft.Win32.RegistryAclExtensions]::GetAccessControl($key,$section)
+                $applied.RemoveAccessRuleSpecific($rule)
+                [Microsoft.Win32.RegistryAclExtensions]::SetAccessControl($key,$applied)
                 $current = [Microsoft.Win32.RegistryAclExtensions]::GetAccessControl($key,$section)
                 Assert-Lab ($current.GetSecurityDescriptorSddlForm($section) -ceq $original) 'the synthetic registry DACL was restored exactly by the test harness'
             } finally { $key.Dispose(); $baseKey.Dispose() }
