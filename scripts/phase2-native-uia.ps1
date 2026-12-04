@@ -25,7 +25,7 @@ $original = Join-Path $PSScriptRoot 'test-f5-native-nsis.ps1'
 $source = [Management.Automation.Language.Parser]::ParseFile($original, [ref]$tokens, [ref]$errors)
 if ($errors) { throw 'The original native helper did not parse.' }
 $helpers = @('Assert-Lab','Start-LabProgram','Wait-Lab','Window-List','Get-ProductWindow','Get-ReadyMainWindow',
-    'Get-WebControl','Focus-VerifiedProduct','Click-InstalledGui','Describe-ProductControls',
+    'Get-WebControl','Invoke-LabControl','Focus-VerifiedProduct','Click-InstalledGui','Describe-ProductControls',
     'Find-TrayControl','Find-ProductQuitMenu','Exit-FromTray','Save-WizardSnapshot')
 $bootstrap = foreach ($statement in $source.EndBlock.Statements) {
     if ($statement -is [Management.Automation.Language.FunctionDefinitionAst] -and $statement.Name -cin $helpers) {
