@@ -259,6 +259,47 @@ function stats() {
   return page.invoke('get_statistics', { start: '2026-11-25', end: '2026-12-31', timezoneOffsetMinutes: -480 });
 }
 
+async function verifyScopedCli() {
+  const receipt = await page.invoke('mcp_prepare_onboarding', {
+    args: {
+      client: 'powershell-cli', permissions: { regularRead: true, fullRead: false, write: false },
+      scope: { departments: ['综合业务部'], taskTypes: null },
+    },
+  });
+  const cli = (args, expected = 'ok') => {
+    const result = spawnSync(join(install, 'in-line-cli.exe'), [...args, '--format', 'json'], {
+      encoding: 'utf8', timeout: 25000, windowsHide: true,
+    });
+    assert(!result.error, 'Installed CLI execution failure');
+    const envelope = JSON.parse(result.stdout);
+    if (expected === 'ok') {
+      assert.equal(envelope.status, 'ok', 'CLI failed: ' + (envelope.error?.code ?? 'unknown'));
+      assert.equal(result.status, 0);
+      return envelope.data;
+    }
+    assert.notEqual(result.status, 0);
+    assert.equal(envelope.error?.code, expected);
+    return null;
+  };
+  try {
+    assert.match(receipt.packageId, /^[a-f0-9]{64}$/);
+    const imported = cli(['client', 'import', '--package', receipt.packageId]);
+    const use = ['--profile', imported.profileName];
+    assert.equal(imported.cliConnectionVerified, true);
+    const history = cli(['task', 'history', String(taskId), ...use]);
+    assert(history.items.some(item => item.kind === 'queue' || item.kind === 'work'));
+    const serialized = JSON.stringify(history);
+    assert(!serialized.includes('operationId') && !serialized.includes(strings.note));
+    cli(['task', 'history', String(taskId + 1), ...use], 'not_found');
+    passed('Installed CLI scoped history and original protocol redaction', {
+      count: history.items.length, kinds: [...new Set(history.items.map(item => item.kind))],
+      redactedFields: history.redactedFields, outsideScope: 'not_found',
+    });
+  } finally {
+    await page.invoke('mcp_revoke_client', { id: receipt.clientId });
+  }
+}
+
 try {
   if (proof.history) {
     installProduct(proof.history.path, 'original ' + scenario);
@@ -314,6 +355,7 @@ try {
     assert.equal(state.after.schema, 16);
     for (const key of ['logHash', 'tasks', 'queue', 'work']) assert.deepEqual(state.after[key], state.before[key]);
     passed('Historical GUI row order, parallel events, source database and statistics stayed consistent', state.after.logHash);
+    if (scenario === 'v16') await verifyScopedCli();
 
     const notes = '补正材料复核完毕，待签发';
     await page.evaluate('(value => {const input = document.querySelector(".log-compose input"); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(input,value); input.dispatchEvent(new Event("input",{bubbles:true}));})(' + JSON.stringify(notes) + ')');
@@ -354,6 +396,15 @@ try {
       noteId: storedNote.id, newWork: lastTwo, backup: basename(backup.path), firstRestore, secondRestore,
     });
   } else {
+    const created = await page.invoke('save_task', {
+      task: {
+        id: null, title: '核对履约通知', taskType: '合同审查', department: '综合业务部',
+        contact: '陈同事', details: '复核通知正文', status: 'pending', priority: 'normal',
+        workload: 'standard', isUrgent: false, requestedDeadline: null, requestedDeadlineLabel: null,
+      },
+    });
+    assert.equal(created.title, '核对履约通知');
+    assert.equal(await hasNotice(), false);
     execFileSync(process.execPath, ['scripts/f5-native-fixture.mjs', 'seed-v8', source, '8'], { timeout: 12000 });
     sqlite(false, db => {
       db.prepare("UPDATE tasks SET title='历史保全确认' WHERE id=?").run(taskId);
