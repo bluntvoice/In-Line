@@ -19,7 +19,13 @@ on:
         default: ""
 
       f5_package_run:
-        description: Successful formal branch dev-build run for F5 native acceptance
+        description: Successful developer build for F5 native acceptance
+        default: ""
+      isolated_candidate_tree:
+        description: Exact Git tree of the authorized F5-R1 validation candidate
+        default: ""
+      isolated_installer_sha256:
+        description: Verified NSIS SHA-256 of the authorized F5-R1 candidate
         default: ""
 permissions:
   contents: read
@@ -230,7 +236,10 @@ jobs:
           if-no-files-found: warn
 
   f5-native:
-    if: github.event_name == 'workflow_dispatch' && inputs.f5_package_run != '' && github.repository == 'bluntvoice/In-Line' && github.ref == 'refs/heads/codex/v050-f1-f2-f3'
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.f5_package_run != '' && github.repository == 'bluntvoice/In-Line' &&
+      ((github.ref == 'refs/heads/codex/v050-f1-f2-f3' && inputs.isolated_candidate_tree == '' && inputs.isolated_installer_sha256 == '') ||
+       (github.ref == 'refs/heads/diagnostics/v050-f5-r1-phase1-20261204' && inputs.isolated_candidate_tree != '' && inputs.isolated_installer_sha256 != ''))
     runs-on: windows-2025
     timeout-minutes: 12
     strategy:
@@ -253,19 +262,25 @@ jobs:
           PACKAGE_RUN: ${{ inputs.f5_package_run }}
           PRODUCT_REF: ${{ inputs.product_ref }}
           SCENARIO: ${{ matrix.scenario }}
+          F5_R1_CANDIDATE_TREE: ${{ inputs.isolated_candidate_tree }}
+          F5_R1_INSTALLER_SHA256: ${{ inputs.isolated_installer_sha256 }}
         run: |
           if ($env:PACKAGE_RUN -cnotmatch '^[0-9]+$' -or $env:PRODUCT_REF -cnotmatch '^[a-f0-9]{40}$') { throw 'Numeric build run and complete product SHA required' }
           if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'Harness checkout mismatch' }
           git merge-base --is-ancestor $env:PRODUCT_REF HEAD
           if ($LASTEXITCODE) { throw 'Product checkout does not belong to the formal integration lineage' }
-          $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:PACKAGE_RUN" | ConvertFrom-Json
-          if ($LASTEXITCODE -or $run.path -ne '.github/workflows/dev-build.yml' -or $run.event -ne 'workflow_dispatch' -or
-              $run.head_branch -ne 'codex/v050-f1-f2-f3' -or $run.head_sha -ne $env:PRODUCT_REF -or $run.conclusion -ne 'success') {
-            throw 'Development installer run must be successful and built from the exact formal branch SHA'
-          }
           $dest = Join-Path $env:RUNNER_TEMP 'f5-package'
-          gh run download $env:PACKAGE_RUN --repo $env:GITHUB_REPOSITORY --name "In-Line-dev-windows-x64-$env:PRODUCT_REF" --dir $dest
-          if ($LASTEXITCODE) { throw 'Cannot download the verified candidate artifact' }
+          if ($env:GITHUB_REF -ceq 'refs/heads/diagnostics/v050-f5-r1-phase1-20261204') {
+            ./scripts/f5-r1-isolated-provenance.ps1 -ProductCommit $env:PRODUCT_REF -ProductTree $env:F5_R1_CANDIDATE_TREE -InstallerSha256 $env:F5_R1_INSTALLER_SHA256 -BuildRun $env:PACKAGE_RUN -Destination $dest
+          } else {
+            $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:PACKAGE_RUN" | ConvertFrom-Json
+            if ($LASTEXITCODE -or $run.path -ne '.github/workflows/dev-build.yml' -or $run.event -ne 'workflow_dispatch' -or
+                $run.head_branch -ne 'codex/v050-f1-f2-f3' -or $run.head_sha -ne $env:PRODUCT_REF -or $run.conclusion -ne 'success') {
+              throw 'Development installer run must be successful and built from the exact formal branch SHA'
+            }
+            gh run download $env:PACKAGE_RUN --repo $env:GITHUB_REPOSITORY --name "In-Line-dev-windows-x64-$env:PRODUCT_REF" --dir $dest
+            if ($LASTEXITCODE) { throw 'Cannot download the verified candidate artifact' }
+          }
           switch ($env:SCENARIO) {
             v8 {
               $baseline = Join-Path $dest 'baseline-v8.exe'
@@ -295,6 +310,7 @@ jobs:
         env:
           PRODUCT_REF: ${{ inputs.product_ref }}
           SCENARIO: ${{ matrix.scenario }}
+          F5_R1_CANDIDATE_TREE: ${{ inputs.isolated_candidate_tree }}
         run: |
           pwsh -NoProfile -STA -File scripts/test-f5-native-nsis.ps1 -Scenario $env:SCENARIO -ProductCommit $env:PRODUCT_REF -PackageDirectory "$env:RUNNER_TEMP/f5-package" -OutputDirectory release/f5-native
           if ($LASTEXITCODE) { exit $LASTEXITCODE }

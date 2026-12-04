@@ -8,7 +8,12 @@ param(
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
     $env:RUNNER_OS -ne 'Windows' -or $env:GITHUB_REPOSITORY -ne 'bluntvoice/In-Line' -or
-    $env:GITHUB_REF -ne 'refs/heads/codex/v050-f1-f2-f3') {
+    ($env:GITHUB_REF -ne 'refs/heads/codex/v050-f1-f2-f3' -and
+        !($env:GITHUB_REF -ceq 'refs/heads/diagnostics/v050-f5-r1-phase1-20261204' -and
+          $ProductCommit -ceq $env:GITHUB_SHA -and (git rev-parse HEAD) -ceq $ProductCommit -and
+          $env:F5_R1_CANDIDATE_TREE -cmatch '^[a-f0-9]{40}$' -and
+          (git rev-parse 'HEAD^{tree}') -ceq $env:F5_R1_CANDIDATE_TREE -and
+          (Test-Path -LiteralPath (Join-Path $OutputDirectory 'provenance.json') -PathType Leaf)))) {
     throw 'F5 native acceptance requires the approved hosted Windows workflow.'
 }
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
@@ -208,8 +213,31 @@ function Run-Wizard([string]$Exe, [string]$Label, [string]$Mode, [string]$Consen
                                 if ($cliInput) {
                                     Assert-Lab (!$cliInput.HasExited) 'in-flight CLI was alive when consent was obtained'
                                 }
+                                if ($Label -eq 'authorized write during install') {
+                                    $request = @{jsonrpc='2.0';id=103;method='tools/call';params=@{name='manage_business_data';arguments=@{
+                                        action='backup';idempotencyKey='f5-active-backup-during-install';reason='安装期间排空实际合成备份'
+                                        intent=@{summary='隔离环境中的合成备份';explicitUserRequest=$true;confirmedRealWork=$true}
+                                    }}}
+                                    $script:drainClient.StandardInput.WriteLine(($request | ConvertTo-Json -Depth 10 -Compress))
+                                    $script:drainClient.StandardInput.Flush()
+                                    $script:writeResult = $script:drainClient.StandardOutput.ReadLineAsync()
+                                    if ($script:writeResult.Wait(50)) {
+                                        $early = ($script:writeResult.Result | ConvertFrom-Json).result.structuredContent
+                                        throw ('Backup returned before the maintenance confirmation with status '+$early.status+'/'+$early.error.code)
+                                    }
+                                    Assert-Lab ($true) 'authorized backup is still in flight before consent'
+                                }
                                 Press-WizardButton $button
                                 $action.consent = @{choice=$Consent; pid=$helper.Id; title=$state.Name}
+                                if ($Label -eq 'authorized write during install') {
+                                    Assert-Lab (!$script:writeResult.IsCompleted -and !$script:drainClient.HasExited) 'original MCP is still serving the backup when consent is sent'
+                                    Assert-Lab ($script:writeResult.Wait(30000)) 'original MCP returned its in-flight backup response'
+                                    $body = ($script:writeResult.Result | ConvertFrom-Json).result.structuredContent
+                                    if ($body.status -ne 'ok') { throw ('In-flight backup returned '+$body.error.code) }
+                                    $archiveName = $body.data.artifactName
+                                    Assert-Lab ($archiveName -cmatch '^manual-mcp-[a-f0-9]+\.db$') 'authorized in-flight backup returned its real artifact receipt'
+                                    $result.drainWrite = @{artifactName=$archiveName}
+                                }
                                 if ($cliInput) {
                                     $cliInput.StandardInput.Close()
                                     Assert-Lab ($cliInput.WaitForExit(10000)) 'CLI exited naturally after its input closed'
@@ -506,7 +534,13 @@ try {
         $payload.records.Count -eq 3 -and $payload.build.databaseSchemaVersion -eq 16 -and $payload.build.mcpVersion -eq 1) 'exact product artifact and payload provenance'
 
     $legacy = $Scenario -in @('v8','v15','v16')
-    $seed = if ($legacy) { Join-Path $PackageDirectory "baseline-$Scenario.exe" } else { $candidate }
+    $seed = if ($legacy) {
+        Join-Path $PackageDirectory "baseline-$Scenario.exe"
+    } elseif ($env:GITHUB_REF -ceq 'refs/heads/diagnostics/v050-f5-r1-phase1-20261204') {
+        $witness = Join-Path $PackageDirectory 'baseline-f5.exe'
+        Assert-Lab ((Read-Hash $witness) -eq 'A56152690FB2309A74BCD57580B606041BF296EAB9B90DDFF8EB201E3C44B1E4') 'paired original F5 setup digest'
+        $witness
+    } else { $candidate }
     $first = Run-Wizard $seed 'initial clean installation' silent
     Assert-Lab ($first.exitCode -eq 0 -and (Test-Path -LiteralPath (Join-Path $install 'in-line.exe'))) 'clean NSIS installation succeeded'
     if (!$legacy) { Assert-Payload }
@@ -640,6 +674,22 @@ try {
         if ($grant) {
             Use-SyntheticDatabase 'verify-settings' 16
             Verify-InstalledAuthorization $sidecar $grant
+            node (Join-Path $PSScriptRoot 'f5-active-writer.mjs') seed $database
+            Assert-Lab ($LASTEXITCODE -eq 0) 'synthetic database contains 50000 additional backup fixture rows'
+            $script:drainClient = Probe-Mcp $sidecar 101 $grant
+            $script:drainClient.StandardInput.WriteLine('{"jsonrpc":"2.0","method":"notifications/initialized"}')
+            $script:drainClient.StandardInput.Flush()
+            $caps = Invoke-McpTool $script:drainClient 102 'get_capabilities' @{}
+            Assert-Lab ($caps.permissions.write -and $caps.clientId -eq $grant.clientId) 'write scenario uses the original synthetic grant'
+            $targets = @($fresh,$script:drainClient)
+            $during = Run-Wizard $candidate 'authorized write during install' install yes
+            Assert-Lab ($during.exitCode -eq 0 -and @($targets | Where-Object { !$_.HasExited }).Count -eq 0) 'NSIS waits for the original GUI and writing MCP to exit'
+            Assert-Payload
+            $folder = Join-Path (Split-Path -Parent $database) 'backups/mcp-created'
+            $archive = Join-Path $folder $result.drainWrite.artifactName
+            $integrity = node (Join-Path $PSScriptRoot 'f5-active-writer.mjs') verify $archive
+            Assert-Lab ($LASTEXITCODE -eq 0) 'complete authorized backup remains after installation'
+            $result.drainWrite.database = $integrity | ConvertFrom-Json
         }
         $cli = Start-LabProgram (Join-Path $install 'in-line-cli.exe') @('--version','--format','json') 'cli' $lab
         Assert-Lab ($cli.WaitForExit(15000) -and $cli.ExitCode -eq 0) 'installed CLI starts after maintenance'
