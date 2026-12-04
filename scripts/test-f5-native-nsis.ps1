@@ -203,24 +203,63 @@ function Describe-ProductControls($Window,[string]$Label) {
     }
     $controls | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $OutputDirectory "$Label-uia.json") -Encoding utf8
 }
-function Find-TrayControl([string]$Name) {
+function Find-TrayControl([string]$Name, [switch]$NotificationOnly) {
+    $walker = [Windows.Automation.TreeWalker]::ControlViewWalker
+    $listed = [Collections.Generic.List[object]]::new()
+    $match = $null
     foreach ($window in (Window-List)) {
         try {
-            if ($window.Current.ClassName -in @('Shell_TrayWnd','NotifyIconOverflowWindow','TopLevelWindowForOverflowXamlIsland')) {
-                $button = Find-LabControl $window ([Windows.Automation.ControlType]::Button) $Name
-                if ($button) { return $button }
+            if ($window.Current.ClassName -notin @('Shell_TrayWnd','NotifyIconOverflowWindow','TopLevelWindowForOverflowXamlIsland')) { continue }
+            foreach ($node in $window.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)) {
+                try {
+                    if ($node.Current.IsOffscreen -or !$node.Current.Name -or $node.Current.ControlType -ne [Windows.Automation.ControlType]::Button) { continue }
+                    $parts = @($node.Current.ClassName,$node.Current.AutomationId)
+                    $parent = $node
+                    for ($i=0; $i -lt 8 -and $parent; $i++) {
+                        $parent = $walker.GetParent($parent)
+                        if ($parent) { $parts += @($parent.Current.ClassName,$parent.Current.AutomationId,$parent.Current.Name) }
+                    }
+                    $chain = $parts -join '|'
+                    $listed.Add(@{name=$node.Current.Name;chain=$chain;root=$window.Current.ClassName})
+                    if ($node.Current.Name -match $Name -and (!$NotificationOnly -or
+                        (($window.Current.ClassName -match 'Overflow' -or $chain -match '(?i)systemtray|notifyicon|notification|通知|托盘') -and
+                        $chain -notmatch '(?i)tasklistbutton|taskbarframe'))) {
+                        if (!$match) { $match=$node }
+                    }
+                } catch [Windows.Automation.ElementNotAvailableException] {}
             }
         } catch [Windows.Automation.ElementNotAvailableException] {}
     }
+    $listed | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $OutputDirectory 'tray-controls.json') -Encoding utf8
+    return $match
+}
+function Find-ProductQuitMenu($Product) {
+    $observed=[Collections.Generic.List[object]]::new()
+    $command=$null
+    foreach ($window in (Window-List)) {
+        try {
+            if ($window.Current.IsOffscreen -or $window.Current.ClassName -notmatch '32768|Xaml|Taskbar') { continue }
+            $items=@($window.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition) |
+                Where-Object { !$_.Current.IsOffscreen -and $_.Current.ControlType -eq [Windows.Automation.ControlType]::MenuItem })
+            $names=@($items | ForEach-Object { $_.Current.Name })
+            $observed.Add(@{class=$window.Current.ClassName;pid=$window.Current.ProcessId;menu=$names})
+            if ($window.Current.ProcessId -ne $Product.Id -and
+                !('打开主界面' -in $names -and '新增事项' -in $names -and '立即备份' -in $names)) { continue }
+            $quit=@($items | Where-Object { $_.Current.Name -ceq '退出' -and $_.Current.IsEnabled })
+            if ($quit.Count -eq 1) { $command=$quit[0]; break }
+        } catch [Windows.Automation.ElementNotAvailableException] {}
+    }
+    $observed | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $OutputDirectory 'tray-menu.json') -Encoding utf8
+    return $command
 }
 function Exit-FromTray($Product) {
-    $name = '^(In Line|排着呢)([｜· ].*)?$'
-    $icon = Find-TrayControl $name
+    $name = '^(In Line|排着呢)([｜· .].*)?$'
+    $icon = Find-TrayControl $name -NotificationOnly
     if (!$icon) {
         $overflow = Find-TrayControl '^(Show hidden icons|显示隐藏的图标)$'
         Invoke-LabControl $overflow
-        Wait-Lab { Find-TrayControl $name } 8 'product tray icon unavailable in the notification overflow'
-        $icon = Find-TrayControl $name
+        Wait-Lab { Find-TrayControl $name -NotificationOnly } 8 'verified notification icon unavailable in the taskbar overflow'
+        $icon = Find-TrayControl $name -NotificationOnly
     }
     $point = [Windows.Point]::new(0,0)
     if (!$icon.TryGetClickablePoint([ref]$point)) {
@@ -231,19 +270,8 @@ function Exit-FromTray($Product) {
     Assert-Lab ([F5WizardNative]::SetPhysicalCursorPos([int]$point.X,[int]$point.Y)) 'pointed to the actual notification icon at physical screen coordinates'
     [F5WizardNative]::mouse_event(8,0,0,0,[UIntPtr]::Zero)
     [F5WizardNative]::mouse_event(16,0,0,0,[UIntPtr]::Zero)
-    $quit = $null
-    $until = [DateTime]::UtcNow.AddSeconds(8)
-    do {
-        foreach ($window in (Window-List)) {
-            try {
-                if ($window.Current.ProcessId -ne $Product.Id) { continue }
-                $quit = Find-LabControl $window ([Windows.Automation.ControlType]::MenuItem) '^退出$'
-                if ($quit) { break }
-            } catch [Windows.Automation.ElementNotAvailableException] {}
-        }
-        if (!$quit) { Start-Sleep -Milliseconds 180 }
-    } while (!$quit -and [DateTime]::UtcNow -lt $until)
-    Invoke-LabControl $quit
+    Wait-Lab { Find-ProductQuitMenu $Product } 10 'the real product tray exit command did not open'
+    Invoke-LabControl (Find-ProductQuitMenu $Product)
     Assert-Lab ($Product.WaitForExit(15000) -and $Product.ExitCode -eq 0) 'the original GUI completed its normal tray exit'
 }
 function Wizard-Button($Window, [string]$Pattern) {
@@ -880,6 +908,12 @@ try {
         Wait-Lab { Get-ReadyMainWindow $gui.Id } 40 'original GUI renderer did not become ready'
         Use-SyntheticDatabase 'seed' 16
         $grant = Seed-SyntheticAuthorization
+        $targets = @($gui)
+        $declined = Run-Wizard $candidate 'cancel preserves the actual GUI and synthetic grant' install no
+        Assert-Lab ($declined.exitCode -ne 0 -and $declined.pauses.Count -eq 0 -and 'cancelled' -in $declined.receipts.reason -and
+            !$gui.HasExited -and (Read-Hash $grant.file) -eq $grant.digest) 'maintenance cancellation preserved the GUI and original grant'
+        Assert-RetryPreflight $oldPrograms
+        Use-SyntheticDatabase 'verify-settings' 16
         $window = Get-ReadyMainWindow $gui.Id
         $window.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern).SetWindowVisualState([Windows.Automation.WindowVisualState]::Maximized)
         Click-InstalledGui $gui.Id '^新增取号'
