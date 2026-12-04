@@ -83,12 +83,12 @@ jobs:
           HISTORY: ${{ matrix.history }}
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: ./scripts/phase2-verify-input.ps1
-      - name: Observe native GUI and SQLite history
+      - name: Observe the installed Windows UI and SQLite history
         shell: pwsh
         env:
           HISTORY: ${{ matrix.history }}
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: node scripts/phase2-native-history.mjs
+        run: ./scripts/phase2-native-uia.ps1
       - uses: actions/upload-artifact@v7
         if: always()
         with:

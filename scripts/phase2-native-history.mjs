@@ -55,11 +55,6 @@ function passed(name, details) {
 function powershell(script) {
   return execFileSync('pwsh', ['-NoLogo', '-NoProfile', '-Command', script], { encoding: 'utf8', timeout: 20000 });
 }
-assert(!existsSync(home) && !existsSync(install) && !existsSync(join(process.env.USERPROFILE, '.in-line')));
-assert.equal(powershell(
-  '[Environment]::UserInteractive -and (Get-Process -Id $PID).SessionId -gt 0 -and !(Get-Process -Name in-line,in-line-mcp,in-line-cli -ErrorAction SilentlyContinue)'
-).trim(), 'True');
-
 function installProduct(file, label) {
   const result = spawnSync(file, ['/S', '/D=' + install], { windowsHide: true, timeout: 120000, encoding: 'utf8' });
   assert.ifError(result.error);
@@ -336,6 +331,23 @@ async function verifyScopedCli() {
     await page.invoke('mcp_revoke_client', { id: receipt.clientId });
   }
 }
+
+const fixtureAction = process.argv[2];
+if (fixtureAction) {
+  assert(['seed-history', 'snapshot'].includes(fixtureAction));
+  if (fixtureAction === 'seed-history') {
+    assert(proof.history);
+    assert.equal(snapshot().schema, Number(scenario.slice(1)));
+    seedHistory();
+  }
+  console.log(JSON.stringify(snapshot()));
+  process.exit(0);
+}
+
+assert(!existsSync(home) && !existsSync(install) && !existsSync(join(process.env.USERPROFILE, '.in-line')));
+assert.equal(powershell(
+  '[Environment]::UserInteractive -and (Get-Process -Id $PID).SessionId -gt 0 -and !(Get-Process -Name in-line,in-line-mcp,in-line-cli -ErrorAction SilentlyContinue)'
+).trim(), 'True');
 
 try {
   if (proof.history) {

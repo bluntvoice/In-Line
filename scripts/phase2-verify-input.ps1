@@ -17,7 +17,7 @@ if ($driver -cne $env:GITHUB_SHA -or (git rev-parse "origin/$branch") -cne $driv
 }
 git merge-base --is-ancestor $base $candidate
 git merge-base --is-ancestor $candidate $driver
-$harnessFiles = @('.github/workflows/native-nsis-acceptance.yml','scripts/phase2-native-history.mjs','scripts/phase2-verify-input.ps1','scripts/phase2-probe-host.ps1')
+$harnessFiles = @('.github/workflows/native-nsis-acceptance.yml','scripts/phase2-native-history.mjs','scripts/phase2-verify-input.ps1','scripts/phase2-probe-host.ps1','scripts/phase2-native-uia.ps1')
 $changed = @(git diff --name-only $candidate $driver)
 if ($changed.Count -ne $harnessFiles.Count -or @($changed | Where-Object { $_ -cnotin $harnessFiles }).Count) {
     throw 'Only the isolated acceptance driver may differ from the verified candidate.'

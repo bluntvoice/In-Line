@@ -1,0 +1,195 @@
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+$OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$branch = 'diagnostics/v050-f5-r1-phase2-20261204'
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
+    $env:RUNNER_OS -ne 'Windows' -or $env:GITHUB_REPOSITORY -ne 'bluntvoice/In-Line' -or
+    $env:GITHUB_REF -cne "refs/heads/$branch" -or (git rev-parse HEAD) -cne $env:GITHUB_SHA) {
+    throw 'Unauthorized native Windows driver.'
+}
+$OutputDirectory = Join-Path $env:GITHUB_WORKSPACE 'phase2-evidence'
+$proof = Get-Content -LiteralPath "$OutputDirectory/provenance.json" -Raw | ConvertFrom-Json
+$candidate = 'b5f22c509a18fb3abaf88c37ae844e5da61dba71'
+if ($proof.driver -cne $env:GITHUB_SHA -or $proof.candidate -cne $candidate -or $proof.scenario -cne $env:HISTORY -or
+    $proof.runner -cne $env:RUNNER_ENVIRONMENT -or (Get-FileHash -LiteralPath $proof.installer).Hash -cne $proof.digest) {
+    throw 'Native package proof mismatch.'
+}
+if ($proof.history -and (Get-FileHash -LiteralPath $proof.history.path).Hash -cne $proof.history.hash) {
+    throw 'Native history proof mismatch.'
+}
+
+# Reuse only the trusted installation driver's native types and UIA functions.
+$tokens = $null
+$errors = $null
+$original = Join-Path $PSScriptRoot 'test-f5-native-nsis.ps1'
+$source = [Management.Automation.Language.Parser]::ParseFile($original, [ref]$tokens, [ref]$errors)
+if ($errors) { throw 'The original native helper did not parse.' }
+$helpers = @('Assert-Lab','Start-LabProgram','Wait-Lab','Window-List','Get-ProductWindow','Get-ReadyMainWindow',
+    'Get-WebControl','Focus-VerifiedProduct','Click-InstalledGui','Describe-ProductControls',
+    'Find-TrayControl','Find-ProductQuitMenu','Exit-FromTray','Save-WizardSnapshot')
+$bootstrap = foreach ($statement in $source.EndBlock.Statements) {
+    if ($statement -is [Management.Automation.Language.FunctionDefinitionAst] -and $statement.Name -cin $helpers) {
+        $statement.Extent.Text
+    } elseif ($statement -is [Management.Automation.Language.PipelineAst] -and
+        $statement.PipelineElements.Count -eq 1 -and
+        $statement.PipelineElements[0] -is [Management.Automation.Language.CommandAst] -and
+        $statement.PipelineElements[0].GetCommandName() -ceq 'Add-Type') {
+        $statement.Extent.Text
+    }
+}
+if (@($bootstrap).Count -ne $helpers.Count + 2) { throw 'Unexpected original UI helper shape.' }
+. ([scriptblock]::Create($bootstrap -join [Environment]::NewLine))
+Add-Type -Name Window -Namespace TimelineEvidence -MemberDefinition '
+    [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr window, int show);
+'
+
+$lab = Join-Path $env:RUNNER_TEMP ('inline-phase2-uia-' + [guid]::NewGuid().ToString('N'))
+$install = Join-Path $lab 'install'
+$appPath = Join-Path $install 'in-line.exe'
+$database = Join-Path $env:APPDATA 'in-line/inline.db'
+$checks = [Collections.Generic.List[object]]::new()
+$processes = [Collections.Generic.List[object]]::new()
+$result = @{scenario=$env:HISTORY;driver=$env:GITHUB_SHA;candidate=$candidate;checks=$checks;processes=$processes;image=$env:ImageVersion;failure=$null}
+$gui = $null
+$title = '核对合同补正材料'
+$otherTitle = '复核授权委托书'
+$note = '收到补正材料，已安排复核'
+$work = '已记录本轮处理，事项进入暂缓队列'
+$exit = '退出 2026-12-01 队列：04（本轮已处理）'
+$arrival = '重新加入 2026-12-01 队列：04'
+$voidNumber = '2026-11-25-08 已作废，永久不回收（重新加入今日队列）'
+$reminder = '事项时间线更新'
+
+function Install-Exact([string]$file, [string]$label) {
+    $process = Start-LabProgram $file @('/S', "/D=$install") $label $lab
+    Assert-Lab ($process.WaitForExit(120000) -and $process.ExitCode -eq 0 -and
+        (Test-Path -LiteralPath $appPath -PathType Leaf)) "$label actual NSIS installation"
+}
+function Start-Application([string]$label) {
+    $process = Start-LabProgram $appPath @() $label $lab
+    $script:gui = $process
+    Wait-Lab { (Get-ReadyMainWindow $process.Id) -or ((Get-Names) -contains $reminder) } 45 "$label main WebView UI did not expose the new-task button or upgrade notice"
+    $window = Get-ProductWindow $process.Id
+    [void][TimelineEvidence.Window]::ShowWindowAsync([IntPtr]$window.Current.NativeWindowHandle,3)
+    Start-Sleep -Milliseconds 400
+    Describe-ProductControls $window $label
+    return $process
+}
+function Get-Names([switch]$All) {
+    $window = Get-ProductWindow $gui.Id
+    if (!$window) { return }
+    foreach ($element in $window.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)) {
+        try {
+            $item = $element.Current
+            if ($item.Name -and ($All -or !$item.IsOffscreen) -and
+                $item.ControlType -eq [Windows.Automation.ControlType]::Text) { $item.Name }
+        } catch [Windows.Automation.ElementNotAvailableException] {}
+    }
+}
+function Confirm-Notice([bool]$expected,[string]$label) {
+    if ($expected) {
+        Wait-Lab { (Get-Names) -contains $reminder } 14 "$label missing upgrade heading"
+        Assert-Lab (@(Get-Names | Where-Object { $_ -match '部分历史记录因采用旧版记录规则' }).Count -gt 0) 'actual Chinese upgrade notice is visible'
+        Describe-ProductControls (Get-ProductWindow $gui.Id) $label
+        $result["capture-$label"] = Save-WizardSnapshot (Get-ProductWindow $gui.Id) $label
+        Click-InstalledGui $gui.Id '^知道了$'
+        Wait-Lab { (Get-Names) -notcontains $reminder } 8 'upgrade notice closed after confirmation'
+    } else {
+        Start-Sleep -Seconds 3
+        Assert-Lab ((Get-Names) -notcontains $reminder) "$label correctly had no upgrade notice"
+        $result["capture-$label"] = Save-WizardSnapshot (Get-ProductWindow $gui.Id) $label
+    }
+}
+function Select-Task([string]$name, [string]$expected) {
+    Click-InstalledGui $gui.Id ('^'+[regex]::Escape($name)+'$') 'Text'
+    Wait-Lab { (Get-Names -All) -contains $expected } 12 "history did not render expected text for $name"
+}
+function Scroll-Detail {
+    $window = Get-ProductWindow $gui.Id
+    $rect = $window.Current.BoundingRectangle
+    [void][F5WizardNative]::SetPhysicalCursorPos([int]($rect.X+$rect.Width*0.88),[int]($rect.Y+$rect.Height*0.65))
+    [F5WizardNative]::mouse_event(0x0800,0,0,[uint32]4294966216,[UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 350
+}
+function Invoke-Fixture([string]$action) {
+    $raw = node "$PSScriptRoot/phase2-native-history.mjs" $action
+    return ($raw | ConvertFrom-Json -Depth 40 -AsHashtable)
+}
+
+try {
+    Assert-Lab ([Environment]::UserInteractive -and (Get-Process -Id $PID).SessionId -gt 0 -and
+        !(Get-Process -Name 'in-line','in-line-cli','in-line-mcp' -ErrorAction SilentlyContinue) -and
+        !(Test-Path -LiteralPath (Split-Path -Parent $database)) -and
+        !(Test-Path -LiteralPath (Join-Path $env:USERPROFILE '.in-line'))) 'fresh interactive Windows runner'
+    [void][IO.Directory]::CreateDirectory($lab)
+    if ($proof.history) {
+        Install-Exact $proof.history.path 'original'
+        $gui = Start-Application 'original-main'
+        Exit-FromTray $gui
+        $gui = $null
+        $result.before = Invoke-Fixture 'seed-history'
+        Assert-Lab ($result.before.schema -eq [int]($env:HISTORY.Substring(1))) 'original executable created the historical schema'
+    }
+    Install-Exact $proof.installer 'candidate'
+    foreach ($record in $proof.payload.records) {
+        Assert-Lab ((Get-FileHash -LiteralPath (Join-Path $install ($record.name + '.exe'))).Hash -eq $record.sha256) "installed $($record.name) identity"
+    }
+    $gui = Start-Application 'candidate-main'
+    Confirm-Notice ($env:HISTORY -in @('v8','v15')) '01-first-start'
+    if ($proof.history) {
+        Select-Task $title $note
+        $names = @(Get-Names -All)
+        $observed = foreach ($label in @($work,$exit,$arrival,$voidNumber,$note,'旧标识残缺，保留退出记录')) {
+            [ordered]@{text=$label;count=@($names | Where-Object { $_ -ceq $label }).Count}
+        }
+        $expected = switch ($env:HISTORY) {
+            'v8' { '1,1,1,1,1,0' }
+            'v15' { '3,1,2,2,1,1' }
+            'v16' { '2,0,1,1,1,0' }
+        }
+        $result.rendered = @($observed)
+        Assert-Lab ((@($observed | ForEach-Object count) -join ',') -ceq $expected) 'native history rendered separate outcomes, exact queue numbers and applicable operation grouping'
+        Scroll-Detail
+        Describe-ProductControls (Get-ProductWindow $gui.Id) '02-history'
+        $result.historyScreenshot = Save-WizardSnapshot (Get-ProductWindow $gui.Id) '02-history'
+        Select-Task $otherTitle '委托书已归档'
+        Assert-Lab ((Get-Names -All) -notcontains $note) 'switching matters did not show stale history'
+        Select-Task $title $note
+        Assert-Lab ((Get-Names) -notcontains $reminder) 'switching and reopening matters did not repeat the notice'
+        $result.after = Invoke-Fixture 'snapshot'
+        Assert-Lab ($result.after.schema -eq 16 -and $result.after.logHash -ceq $result.before.logHash) 'migration and GUI read preserved all original timeline rows'
+        foreach ($key in @('tasks','queue','work')) {
+            $before = ConvertTo-Json -InputObject $result.before[$key] -Depth 25 -Compress
+            $after = ConvertTo-Json -InputObject $result.after[$key] -Depth 25 -Compress
+            Assert-Lab ($before -ceq $after) "migration and GUI read preserved $key"
+        }
+    }
+    Exit-FromTray $gui
+    $gui = Start-Application 'candidate-restarted'
+    Confirm-Notice $false '03-after-restart'
+    Exit-FromTray $gui
+    $gui = $null
+    Install-Exact $proof.installer 'same-package-cover'
+    $gui = Start-Application 'candidate-after-cover'
+    Confirm-Notice $false '04-after-cover'
+    Exit-FromTray $gui
+    $gui = $null
+} catch {
+    $result.failure = @{message=$_.Exception.Message;stack=$_.ScriptStackTrace}
+    if ($gui -and !$gui.HasExited) {
+        $window = Get-ProductWindow $gui.Id
+        if ($window) {
+            try {
+                Describe-ProductControls $window 'failure'
+                $result.failureScreenshot = Save-WizardSnapshot $window 'failure'
+            } catch { $result.captureError = $_.Exception.Message }
+        }
+    }
+    throw
+} finally {
+    $result | ConvertTo-Json -Depth 40 | Set-Content -LiteralPath "$OutputDirectory/results.json" -Encoding UTF8
+    if ($gui -and !$gui.HasExited -and $gui.Path -ceq $appPath) {
+        $gui.Kill()
+        [void]$gui.WaitForExit(10000)
+    }
+}
