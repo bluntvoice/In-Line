@@ -46,6 +46,33 @@ public static class F5WizardNative {
     public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")]
     public static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
+    [StructLayout(LayoutKind.Sequential)]
+    public struct Rect { public int Left,Top,Right,Bottom; }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct IconIdentifier { public uint Size; public IntPtr Window; public uint Id; public Guid Guid; }
+    private delegate bool EnumCallback(IntPtr window, IntPtr state);
+    [DllImport("user32.dll")] private static extern bool EnumWindows(EnumCallback handler, IntPtr state);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr window, System.Text.StringBuilder name, int count);
+    [DllImport("shell32.dll")] private static extern int Shell_NotifyIconGetRect(ref IconIdentifier icon, out Rect rect);
+    public static int ProductTrayRect(uint product, out Rect rect) {
+        IntPtr found = IntPtr.Zero;
+        int count = 0;
+        EnumWindows((window, state) => {
+            uint owner;
+            GetWindowThreadProcessId(window,out owner);
+            if(owner != product) return true;
+            var name = new System.Text.StringBuilder(128);
+            GetClassName(window,name,name.Capacity);
+            if(name.ToString() == "tray_icon_app") { found=window; count++; }
+            return true;
+        }, IntPtr.Zero);
+        rect = new Rect();
+        if(count != 1) return -1;
+        // tray-icon 0.24.1 starts its internal id at 1. In Line registers one icon.
+        var icon = new IconIdentifier { Size=(uint)Marshal.SizeOf(typeof(IconIdentifier)), Window=found, Id=1 };
+        return Shell_NotifyIconGetRect(ref icon,out rect);
+    }
     [DllImport("user32.dll")]
     public static extern void mouse_event(uint flags, uint x, uint y, uint data, UIntPtr extra);
 }
@@ -253,25 +280,26 @@ function Find-ProductQuitMenu($Product) {
     return $command
 }
 function Exit-FromTray($Product) {
-    $name = '^(In Line|排着呢)([｜· .].*)?$'
-    $icon = Find-TrayControl $name -NotificationOnly
-    if (!$icon) {
-        $overflow = Find-TrayControl '^(Show hidden icons|显示隐藏的图标)$'
-        Invoke-LabControl $overflow
-        Wait-Lab { Find-TrayControl $name -NotificationOnly } 8 'verified notification icon unavailable in the taskbar overflow'
-        $icon = Find-TrayControl $name -NotificationOnly
-    }
-    $point = [Windows.Point]::new(0,0)
-    if (!$icon.TryGetClickablePoint([ref]$point)) {
-        $bounds = $icon.Current.BoundingRectangle
-        Assert-Lab (!$icon.Current.IsOffscreen -and !$bounds.IsEmpty -and $bounds.Width -gt 0 -and $bounds.Height -gt 0) 'the actual notification icon has a visible rectangle'
-        $point = [Windows.Point]::new($bounds.X+$bounds.Width/2,$bounds.Y+$bounds.Height/2)
-    }
-    Assert-Lab ([F5WizardNative]::SetPhysicalCursorPos([int]$point.X,[int]$point.Y)) 'pointed to the actual notification icon at physical screen coordinates'
+    $overflow = Find-TrayControl '^(Show hidden icons(?: Show)?|显示隐藏的图标)$'
+    if ($overflow) { Invoke-LabControl $overflow; Start-Sleep -Milliseconds 300 }
+    $bounds = [F5WizardNative+Rect]::new()
+    $shellResult = [F5WizardNative]::ProductTrayRect([uint32]$Product.Id,[ref]$bounds)
+    $result.trayIcon = @{shellResult=$shellResult;pid=$Product.Id;left=$bounds.Left;right=$bounds.Right;top=$bounds.Top;bottom=$bounds.Bottom}
+    Assert-Lab ($shellResult -eq 0 -and $bounds.Right -gt $bounds.Left -and $bounds.Bottom -gt $bounds.Top) 'Windows Shell resolved the original process notification icon'
+    Assert-Lab ([F5WizardNative]::SetPhysicalCursorPos([int](($bounds.Left+$bounds.Right)/2),[int](($bounds.Top+$bounds.Bottom)/2))) 'pointed to the verified product notification icon'
     [F5WizardNative]::mouse_event(8,0,0,0,[UIntPtr]::Zero)
     [F5WizardNative]::mouse_event(16,0,0,0,[UIntPtr]::Zero)
     Wait-Lab { Find-ProductQuitMenu $Product } 10 'the real product tray exit command did not open'
-    Invoke-LabControl (Find-ProductQuitMenu $Product)
+    $exitItem = Find-ProductQuitMenu $Product
+    $invoke=$null
+    if ($exitItem.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$invoke)) { $invoke.Invoke() }
+    else {
+        $menuBounds=$exitItem.Current.BoundingRectangle
+        Assert-Lab (!$menuBounds.IsEmpty -and !$exitItem.Current.IsOffscreen -and
+            [F5WizardNative]::SetPhysicalCursorPos([int]($menuBounds.X+$menuBounds.Width/2),[int]($menuBounds.Y+$menuBounds.Height/2))) 'verified the original product Exit menu item coordinates'
+        [F5WizardNative]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
+        [F5WizardNative]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
+    }
     Assert-Lab ($Product.WaitForExit(15000) -and $Product.ExitCode -eq 0) 'the original GUI completed its normal tray exit'
 }
 function Wizard-Button($Window, [string]$Pattern) {
