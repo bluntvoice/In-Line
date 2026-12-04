@@ -250,7 +250,7 @@ jobs:
       fail-fast: false
       max-parallel: 4
       matrix:
-        scenario: ${{ fromJSON(inputs.isolated_followup && '["fresh","foreign-user","rollback","gui-retry","gui-write","write-fault"]' || '["fresh","single","multiple","desktop","tray","uninstall","foreign-user","retry","rollback","helper-exit","gui-retry","write-fault","gui-write","v8","v15","v16"]') }}
+        scenario: ${{ fromJSON(inputs.isolated_followup && '["rollback","gui-retry","gui-write","write-fault"]' || '["fresh","single","multiple","desktop","tray","uninstall","foreign-user","retry","rollback","helper-exit","gui-retry","write-fault","gui-write","v8","v15","v16"]') }}
     steps:
       - uses: actions/checkout@v7
         with:

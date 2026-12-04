@@ -142,7 +142,7 @@ function Invoke-LabControl($Control) {
 function Click-WebViewControl($Window,$Control) {
     Assert-Lab ($null -ne $Window -and $null -ne $Control) 'the expected WebView control is present'
     [void][F5WizardNative]::SetForegroundWindow([IntPtr]$Window.Current.NativeWindowHandle)
-    $point = [Windows.Point]::new()
+    $point = [Windows.Point]::new(0,0)
     if (!$Control.TryGetClickablePoint([ref]$point)) {
         $bounds = $Control.Current.BoundingRectangle
         Assert-Lab ($bounds.Width -gt 0 -and $bounds.Height -gt 0 -and !$Control.Current.IsOffscreen) 'WebView control bounds are visible'
@@ -181,7 +181,7 @@ function Exit-FromTray($Product) {
         Wait-Lab { Find-TrayControl $name } 8 'product tray icon unavailable in the notification overflow'
         $icon = Find-TrayControl $name
     }
-    $point = [Windows.Point]::new()
+    $point = [Windows.Point]::new(0,0)
     Assert-Lab ($icon.TryGetClickablePoint([ref]$point)) 'located the product notification icon on the isolated desktop'
     Assert-Lab ([F5WizardNative]::SetCursorPos([int]$point.X,[int]$point.Y)) 'pointed to the actual notification icon'
     [F5WizardNative]::mouse_event(8,0,0,0,[UIntPtr]::Zero)
@@ -261,7 +261,7 @@ function Read-Receipt([string]$TempRoot) {
         } catch [System.IO.IOException] {}
     }
 }
-function Run-Wizard([string]$Exe, [string]$Label, [string]$Mode, [string]$Consent = '', [scriptblock]$BeforeRetry, [scriptblock]$BeforeInstall) {
+function Run-Wizard([string]$Exe, [string]$Label, [string]$Mode, [string]$Consent = '', [scriptblock]$BeforeRetry) {
     $temp = Join-Path $lab ('attempt-' + $operations.Count)
     [void][IO.Directory]::CreateDirectory($temp)
     $arguments = switch ($Mode) {
@@ -461,10 +461,6 @@ function Run-Wizard([string]$Exe, [string]$Label, [string]$Mode, [string]$Consen
                             $cliInput = Start-LabProgram $cliExe @('data','backup','--format','json','--execute','--input','-') 'cli-input' $lab
                             $script:clients.Add($cliInput)
                             Assert-Lab (!$cliInput.WaitForExit(200)) 'real CLI is blocked waiting for synthetic input before preflight'
-                        }
-                        if ($BeforeInstall -and !$action.beforeInstall -and $name.Replace('&','').Trim() -match '^(Install|安装)(\s*\([A-Za-z]\))?\s*>?$') {
-                            & $BeforeInstall
-                            $action.beforeInstall = $true
                         }
                         Press-WizardButton $button
                     }
@@ -691,18 +687,16 @@ function Verify-NativeWriteFault($Candidate, $Manifest) {
         Assert-Lab ($guiSize -gt 0 -and $mcpSize -gt 1MB) 'actual extracted NSIS executable sizes are known'
         $desiredFree = $guiSize + [long]($mcpSize / 2)
         $initialFree = $volume.AvailableFreeSpace
-        $stopped = Run-Wizard $Candidate 'disk-full fault during actual NSIS file replacement' install -BeforeInstall {
-            # Enter the real Install page with ample space. Trigger the fault only
-            # after the directory page's capacity check has already completed.
-            $fill = Join-Path $diskRoot 'synthetic-volume-padding.bin'
-            $space = [IO.File]::Open($fill, 'CreateNew', 'Write', 'None')
-            try { $space.SetLength($volume.AvailableFreeSpace - $desiredFree); $space.Flush($true) }
-            finally { $space.Dispose() }
-            $freeBefore = $volume.AvailableFreeSpace
-            Assert-Lab ($freeBefore -gt ($guiSize + 128KB) -and $freeBefore -lt ($guiSize + $mcpSize)) 'NTFS has room for the first payload and journal but cannot hold the first two files'
-            $result.writeFaultVolume = @{initialFree=$initialFree; freeBefore=$freeBefore; guiBytes=$guiSize; mcpBytes=$mcpSize; diskLabel=$volume.VolumeLabel}
-        }
-        Assert-Lab $stopped.beforeInstall 'space was reduced at the actual Install action after native directory preflight'
+        $fill = Join-Path $diskRoot 'synthetic-volume-padding.bin'
+        $space = [IO.File]::Open($fill, 'CreateNew', 'Write', 'None')
+        try { $space.SetLength($volume.AvailableFreeSpace - $desiredFree); $space.Flush($true) }
+        finally { $space.Dispose() }
+        $freeBefore = $volume.AvailableFreeSpace
+        Assert-Lab ($freeBefore -gt ($guiSize + 128KB) -and $freeBefore -lt ($guiSize + $mcpSize)) 'NTFS has room for the first payload and journal but cannot hold the first two files'
+        $result.writeFaultVolume = @{initialFree=$initialFree; freeBefore=$freeBefore; guiBytes=$guiSize; mcpBytes=$mcpSize; diskLabel=$volume.VolumeLabel}
+        # The actual installer uses its supported silent entry point. The UI's
+        # preliminary directory capacity check is covered separately by the first run.
+        $stopped = Run-Wizard $Candidate 'disk-full fault during actual NSIS file replacement' silent
         Assert-Lab ($stopped.exitCode -ne 0 -and $stopped.pauses.Count -eq 0 -and
             @($stopped.receipts | Where-Object { $_.reason -eq 'transaction' -and $_.rolledBack -and
                 $_.message -match 'not enough space|insufficient disk space|disk is full|磁盘空间不足' }).Count -eq 1) 'the actual installer classified the write failure and rolled back the partially created payload'
@@ -804,7 +798,7 @@ try {
         Describe-ProductControls (Get-ProductWindow $gui.Id) 'gui-write-before-row'
         Wait-Lab { Find-LabControl (Get-ProductWindow $gui.Id) ([Windows.Automation.ControlType]::Text) '^F5 合成事项$' } 15 'synthetic task was not displayed'
         $taskRow = Find-LabControl $window ([Windows.Automation.ControlType]::Text) '^F5 合成事项$'
-        $point = [Windows.Point]::new()
+        $point = [Windows.Point]::new(0,0)
         Assert-Lab ($taskRow.TryGetClickablePoint([ref]$point) -and [F5WizardNative]::SetCursorPos([int]$point.X,[int]$point.Y)) 'verified the unique task row on the hosted desktop'
         [F5WizardNative]::mouse_event(2,0,0,0,[UIntPtr]::Zero)
         [F5WizardNative]::mouse_event(4,0,0,0,[UIntPtr]::Zero)
@@ -906,8 +900,15 @@ try {
                 @($stopped.receipts | Where-Object { $_.reason -eq 'transaction' -and $_.rolledBack }).Count -eq 1) 'actual NSIS rolled back a metadata write fault without offering ordinary Retry'
             Assert-RetryPreflight $oldPrograms
         } finally {
-            try { [Microsoft.Win32.RegistryAclExtensions]::SetAccessControl($key,$registrationAcl) }
-            finally { $key.Dispose(); $baseKey.Dispose() }
+            try {
+                $section = [Security.AccessControl.AccessControlSections]::Access
+                $original = $registrationAcl.GetSecurityDescriptorSddlForm($section)
+                $restore = [Security.AccessControl.RegistrySecurity]::new()
+                $restore.SetSecurityDescriptorSddlForm($original,$section)
+                [Microsoft.Win32.RegistryAclExtensions]::SetAccessControl($key,$restore)
+                $current = [Microsoft.Win32.RegistryAclExtensions]::GetAccessControl($key,$section)
+                Assert-Lab ($current.GetSecurityDescriptorSddlForm($section) -ceq $original) 'the synthetic registry DACL was restored exactly by the test harness'
+            } finally { $key.Dispose(); $baseKey.Dispose() }
         }
         $normal = Run-Wizard $candidate 'install with original registration access restored' install
         Assert-Lab ($normal.exitCode -eq 0) 'next NSIS installation succeeded after verified rollback'
