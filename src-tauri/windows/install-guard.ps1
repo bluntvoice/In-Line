@@ -49,6 +49,7 @@ try {
             'drain_pending' { '15' }
             'permission' { '16' }
             'transaction' { '17' }
+            'file_busy' { '21' }
             default { '19' }
         }
         if ($result.Code -eq 2) { $reason = '18' }

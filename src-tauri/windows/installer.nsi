@@ -170,6 +170,7 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 ; Installer pages, must be ordered as they appear
 ; 1. Welcome Page
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
+!define MUI_WELCOMEPAGE_TEXT "$(MUI_TEXT_WELCOME_INFO_TEXT)$\r$\n$\r$\n安装或升级前，请先退出正在运行的 In Line。请从系统托盘菜单选择“退出”。安装程序将尝试安全关闭相关 MCP 连接。如仍有占用，请按提示解除占用后重试。"
 !insertmacro MUI_PAGE_WELCOME
 
 ; 2. License Page (if defined)

@@ -48,7 +48,7 @@ foreach ($operation in @('install','uninstall')) {
     foreach ($point in 1..5) {
         $f=Fixture ($operation+'-fault-'+$point); $before=Snapshot $f.root
         $r=[InLine.Installer.Guard]::Run($f.root,$f.payload,$operation,$point)
-        Assert ($r.Code -ne 0 -and $r.RolledBack) ('Failure not rolled back: '+$r.Message)
+        Assert ($r.Code -eq 1 -and $r.Reason -eq 'transaction' -and $r.RolledBack) ('Failure not classified as a transaction rollback: '+$r.Message)
         EqualSnapshot $before (Snapshot $f.root)
         Assert (!(Test-Path (Join-Path $f.root '.in-line-install-transaction'))) 'Rollback barrier not cleared'
         Pass ($operation+' failure rollback after file '+$point)
@@ -64,14 +64,34 @@ Assert $r.RolledBack $r.Message; EqualSnapshot $before (Snapshot $f.root); Pass 
 
 $f=Fixture 'held-file'; $before=Snapshot $f.root
 $held=[IO.File]::Open((Join-Path $f.root 'in-line-cli.exe'),[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
-try { $r=[InLine.Installer.Guard]::Run($f.root,$f.payload,'install',-1); Assert ($r.Code -ne 0) 'Ignored held file'; EqualSnapshot $before (Snapshot $f.root) } finally { $held.Dispose() }
-Pass 'all-file preflight rejects a locked companion before mutation'
+try {
+    foreach ($attempt in 1..3) {
+        $r=[InLine.Installer.Guard]::Run($f.root,$f.payload,'install',-1)
+        Assert ($r.Code -eq 1 -and $r.Reason -eq 'file_busy' -and !$r.RolledBack) "Attempt $attempt did not report a pre-write sharing conflict"
+        EqualSnapshot $before (Snapshot $f.root)
+        foreach ($state in @('.in-line-install.lock','.in-line-install-preparation','.in-line-install-transaction')) {
+            Assert (!(Test-Path (Join-Path $f.root $state))) "Attempt $attempt left $state"
+        }
+    }
+} finally { $held.Dispose() }
+$r=[InLine.Installer.Guard]::Run($f.root,$f.payload,'install',-1)
+Assert ($r.Code -eq 0) $r.Message
+$r=[InLine.Installer.Guard]::Run($f.root,$f.payload,'finalize',-1)
+Assert ($r.Code -eq 0) $r.Message
+foreach ($name in $names) {
+    Assert ((Get-FileHash (Join-Path $f.root $name)).Hash -eq (Get-FileHash (Join-Path $f.payload $name)).Hash) "Retry installed an incomplete group: $name"
+}
+$after=Snapshot $f.root
+foreach ($name in $before.Keys) {
+    if ($name -notin $names) { Assert ($after[$name] -eq $before[$name]) "Retry changed protected file: $name" }
+}
+Pass 'repeated sharing conflicts leave no write or preparation, release allows one verified installation'
 
 $f=Fixture 'denied-access'; $before=Snapshot $f.root; $denied=Join-Path $f.root 'in-line-mcp.exe'
 $acl=Get-Acl -LiteralPath $denied; $saved=$acl.Sddl
 $rule=[Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.WindowsIdentity]::GetCurrent().User,[Security.AccessControl.FileSystemRights]'Write,Delete',[Security.AccessControl.AccessControlType]::Deny)
 $acl.AddAccessRule($rule); Set-Acl -LiteralPath $denied -AclObject $acl
-try { $r=[InLine.Installer.Guard]::Run($f.root,$f.payload,'install',-1); Assert ($r.Code -ne 0) 'Ignored access denial'; EqualSnapshot $before (Snapshot $f.root) } finally { $restore=Get-Acl -LiteralPath $denied; $restore.SetSecurityDescriptorSddlForm($saved); Set-Acl -LiteralPath $denied -AclObject $restore }
+try { $r=[InLine.Installer.Guard]::Run($f.root,$f.payload,'install',-1); Assert ($r.Code -eq 1 -and $r.Reason -eq 'permission' -and !$r.RolledBack) 'Ignored or misclassified pre-write access denial'; EqualSnapshot $before (Snapshot $f.root) } finally { $restore=Get-Acl -LiteralPath $denied; $restore.SetSecurityDescriptorSddlForm($saved); Set-Acl -LiteralPath $denied -AclObject $restore }
 Pass 'access denial stops without fallback or data change'
 
 $f=Fixture 'serialized-installers'; $before=Snapshot $f.root
@@ -142,7 +162,14 @@ $before=Snapshot $f.root; $r=[InLine.Installer.Guard]::Run($junction,$f.payload,
 Assert ($r.Code -ne 0) 'Accepted redirected directory'; EqualSnapshot $before (Snapshot $f.root); Pass 'junction target rejected'
 
 # Real, harmless fixture executables: controlled only by their private exit file.
-$fixtureSource='using System; using System.IO; using System.Threading; class Fixture { static void Main(string[] args) { while (!File.Exists(args[0])) Thread.Sleep(20); } }'
+$fixtureSource='using System; using System.IO; using System.Threading; class Fixture { static void Main(string[] args) { File.WriteAllText(args[0]+".ready","ready"); while (!File.Exists(args[0])) Thread.Sleep(20); } }'
+function Wait-Fixture($Process,[string]$Signal) {
+    $until=[DateTime]::UtcNow.AddSeconds(8)
+    while (!(Test-Path -LiteralPath ($Signal+'.ready')) -and !$Process.HasExited -and [DateTime]::UtcNow -lt $until) {
+        Start-Sleep -Milliseconds 40
+    }
+    Assert ((Test-Path -LiteralPath ($Signal+'.ready')) -and !$Process.HasExited) 'Fixture process did not become ready'
+}
 $fixtureExe=Join-Path $testRoot 'fixture.exe'
 Add-Type -TypeDefinition $fixtureSource -OutputAssembly $fixtureExe -OutputType ConsoleApplication
 $f=Fixture 'live-target'; $other=Fixture 'other-install'
@@ -152,7 +179,8 @@ $targetSignal=Join-Path $testRoot 'target.exit'; $otherSignal=Join-Path $testRoo
 $target=Start-Process -FilePath (Join-Path $f.root 'in-line-mcp.exe') -ArgumentList ('"'+$targetSignal+'"') -WindowStyle Hidden -PassThru
 $nonTarget=Start-Process -FilePath (Join-Path $other.root 'in-line-mcp.exe') -ArgumentList ('"'+$otherSignal+'"') -WindowStyle Hidden -PassThru
 try {
-    Start-Sleep -Milliseconds 150
+    Wait-Fixture $target $targetSignal
+    Wait-Fixture $nonTarget $otherSignal
     $targetStart=$target.StartTime.Ticks; $otherStart=$nonTarget.StartTime.Ticks; $before=Snapshot $f.root; $otherBefore=Snapshot $other.root
     $identified=[InLine.Installer.Guard]::Inspect($f.root)
     Assert (@($identified | Where-Object { $_.Pid -eq $target.Id -and $_.IdentityConfirmed }).Count -eq 1) 'Target holder identity not confirmed'
@@ -185,6 +213,50 @@ try {
     [IO.File]::WriteAllText($targetSignal,'exit'); [IO.File]::WriteAllText($otherSignal,'exit')
     Assert ($target.WaitForExit(5000) -and $nonTarget.WaitForExit(5000)) 'Fixture cleanup failed'
     $target.Dispose(); $nonTarget.Dispose()
+}
+
+# Test-only instrumentation launches a second process directly between the actual
+# Restart Manager sizing/read calls. Neither the installed code nor the trust checks are stubbed.
+$probe=Join-Path $testRoot 'growing-holder-list'
+New-Item -ItemType Directory -Path $probe | Out-Null
+$guardPath=Join-Path $repository 'src-tauri/windows/InstallGuard.cs'
+$metadataPath=Join-Path $repository 'src-tauri/windows/InstallMetadata.cs'
+$probeSource=[IO.File]::ReadAllText($guardPath).Replace('namespace InLine.Installer {','namespace InLine.InstallerEnumerationTest {')
+$actualQuery='error=RmGetList(session,out needed,ref count,list,ref reason);'
+Assert ([regex]::Matches($probeSource,[regex]::Escape($actualQuery)).Count -eq 1) 'Restart Manager query instrumentation marker changed'
+$probeSource=$probeSource.Replace('public static class Guard {','public static class Guard { public static Action BeforeFilledHolderQuery;')
+$probeSource=$probeSource.Replace($actualQuery,'if(capacity>0 && BeforeFilledHolderQuery!=null) BeforeFilledHolderQuery(); '+$actualQuery)
+$probeGuard=Join-Path $probe 'InstallGuard.cs'
+$probeMetadata=Join-Path $probe 'InstallMetadata.cs'
+[IO.File]::WriteAllText($probeGuard,$probeSource)
+[IO.File]::WriteAllText($probeMetadata,[IO.File]::ReadAllText($metadataPath).Replace('namespace InLine.Installer {','namespace InLine.InstallerEnumerationTest {'))
+Add-Type -Path $probeGuard,$probeMetadata -ReferencedAssemblies 'System.dll','System.Core.dll','System.Xml.dll'
+$image=Join-Path $probe 'in-line-mcp.exe'
+Copy-Item -LiteralPath $fixtureExe -Destination $image
+$firstSignal=Join-Path $probe 'first.exit'
+$secondSignal=Join-Path $probe 'second.exit'
+$first=Start-Process -FilePath $image -ArgumentList ('"'+$firstSignal+'"') -WindowStyle Hidden -PassThru
+$script:addedHolder=$null
+try {
+    Wait-Fixture $first $firstSignal
+    [InLine.InstallerEnumerationTest.Guard]::BeforeFilledHolderQuery=[Action]{
+        [InLine.InstallerEnumerationTest.Guard]::BeforeFilledHolderQuery=$null
+        $script:addedHolder=Start-Process -FilePath $image -ArgumentList ('"'+$secondSignal+'"') -WindowStyle Hidden -PassThru
+        Wait-Fixture $script:addedHolder $secondSignal
+    }
+    $found=@([InLine.InstallerEnumerationTest.Guard]::Inspect($probe))
+    Assert ($null -ne $script:addedHolder -and $found.Count -eq 2 -and
+        @($found | Where-Object { $_.IdentityConfirmed -and $_.Pid -in @($first.Id,$script:addedHolder.Id) }).Count -eq 2) 'Restart Manager did not re-read and verify both exact holders after the buffer grew'
+    Pass 'real Windows holder-list growth rechecks both exact process identities'
+} finally {
+    [InLine.InstallerEnumerationTest.Guard]::BeforeFilledHolderQuery=$null
+    [IO.File]::WriteAllText($firstSignal,'exit'); [IO.File]::WriteAllText($secondSignal,'exit')
+    Assert ($first.WaitForExit(8000)) 'First enumeration fixture did not close normally'
+    $first.Dispose()
+    if ($script:addedHolder) {
+        Assert ($script:addedHolder.WaitForExit(8000)) 'Second enumeration fixture did not close normally'
+        $script:addedHolder.Dispose()
+    }
 }
 
 $oldTemp=$env:TEMP

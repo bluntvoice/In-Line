@@ -74,6 +74,9 @@ Var InLineGuardDetails
     ${Case} "18"
       StrCpy $InLineGuardSummary "恢复尚未核验完成。请保留恢复资料，暂停使用此安装目录。"
       ${Break}
+    ${Case} "21"
+      StrCpy $InLineGuardSummary "目标文件仍被占用，无法取得安装所需的独占访问。"
+      ${Break}
     ${Default}
       StrCpy $InLineGuardSummary "无法确认文件组安全可用，安装或卸载已停止。"
   ${EndSwitch}
@@ -83,8 +86,27 @@ Var InLineGuardDetails
   ${EndIf}
 !macroend
 !macro InLineRequireGuard OPERATION
+  !if "${OPERATION}" == "install"
+    inline_install_guard_retry:
+  !endif
   !insertmacro InLineGuard "${OPERATION}"
   ${If} $0 != 0
+    !if "${OPERATION}" == "install"
+      ${If} $0 == 1
+      ${AndIf} $InLineInteractiveMaintenance == 1
+        ${Switch} $InLineGuardReason
+          ${Case} "10"
+          ${Case} "12"
+          ${Case} "13"
+          ${Case} "15"
+          ${Case} "16"
+          ${Case} "21"
+            MessageBox MB_ICONEXCLAMATION|MB_RETRYCANCEL|MB_DEFBUTTON2 "$InLineGuardSummary$\r$\n$InLineGuardDetails$\r$\n$\r$\n如 In Line 仍驻留在系统托盘，请从托盘菜单选择“退出”。如旧版 MCP 仍占用，请在对应客户端正常断开连接。解除占用或修正访问权限后，点击“重试”继续安装。" IDRETRY inline_install_guard_retry
+            SetErrorLevel 1
+            Abort
+        ${EndSwitch}
+      ${EndIf}
+    !endif
     SetErrorLevel 1
     IfSilent +2
     MessageBox MB_ICONSTOP "$InLineGuardSummary$\r$\n$InLineGuardDetails$\r$\n诊断日志位于当前用户的临时目录。"
