@@ -30,6 +30,43 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  phase2-history:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'bluntvoice/In-Line' && github.ref == 'refs/heads/diagnostics/v050-f5-r1-phase2-20261204' && inputs.f5_package_run == '47287201683' && inputs.product_ref == 'b5f22c509a18fb3abaf88c37ae844e5da61dba71'
+    runs-on: windows-2025
+    timeout-minutes: 27
+    strategy:
+      fail-fast: false
+      matrix:
+        history: [v8, v15, v16, fresh]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+      - name: Verify exact development package and original historical installer
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCT_REF: ${{ inputs.product_ref }}
+          BUILD_RUN: ${{ inputs.f5_package_run }}
+          HISTORY: ${{ matrix.history }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: ./scripts/phase2-verify-input.ps1
+      - name: Observe native GUI and SQLite history
+        shell: pwsh
+        env:
+          HISTORY: ${{ matrix.history }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: node scripts/phase2-native-history.mjs
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: phase2-history-${{ matrix.history }}-${{ github.run_attempt }}
+          path: phase2-evidence/**
+          if-no-files-found: error
+          retention-days: 14
   metadata-components:
     if: github.event_name == 'workflow_dispatch' && (inputs.f5_package_run == '' || (github.repository == 'bluntvoice/In-Line' && github.ref == 'refs/heads/codex/v050-f1-f2-f3'))
     runs-on: windows-2025
