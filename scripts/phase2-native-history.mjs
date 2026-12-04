@@ -28,7 +28,9 @@ const database = join(home, 'inline.db');
 const source = join(process.env.RUNNER_TEMP, 'inline-phase2-restore-origin.db');
 const install = join(process.env.RUNNER_TEMP, 'inline-phase2-installed');
 const program = join(install, 'in-line.exe');
-const webview = 'http://127.0.0.1:39475';
+const debugPort = 39475;
+const webview = 'http://127.0.0.1:' + debugPort;
+const profile = join(process.env.RUNNER_TEMP, 'inline-phase2-webview');
 const title = '核对合同补正材料';
 const otherTitle = '复核授权委托书';
 const taskId = 87101;
@@ -83,16 +85,31 @@ async function waitFor(read, label, duration = 35000) {
 
 let child, page;
 async function openApp(label) {
+  const environment = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+    !/TOKEN|SECRET|PASSWORD|CREDENTIAL|^IN_LINE_MCP_/i.test(key)));
   child = spawn(program, [], {
-    env: { ...process.env, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=39475' },
+    cwd: install,
+    env: {
+      ...environment,
+      WEBVIEW2_USER_DATA_FOLDER: profile,
+      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=' + debugPort,
+    },
     stdio: 'ignore',
   });
-  const target = await waitFor(async () => {
-    assert.equal(child.exitCode, null);
-    const response = await fetch(webview + '/json/list', { signal: AbortSignal.timeout(2500) });
-    return (await response.json()).find(item => item.type === 'page' && item.url.includes('tauri.localhost') &&
-      /#\/main(?:$|[/?])/.test(item.url));
-  }, 'No native main WebView target');
+  let target;
+  try {
+    target = await waitFor(async () => {
+      assert.equal(child.exitCode, null);
+      const response = await fetch(webview + '/json/list', { signal: AbortSignal.timeout(2500) });
+      const targets = await response.json();
+      state.webviewTargets = targets.map(item => ({ type: item.type, title: item.title, url: item.url }));
+      return targets.find(item => item.type === 'page' && item.url.includes('tauri.localhost') &&
+        /#\/main(?:$|[/?])/.test(item.url));
+    }, 'No native main WebView target', 48000);
+  } catch (error) {
+    saveLaunchEvidence(label);
+    throw error;
+  }
   const socket = new WebSocket(target.webSocketDebuggerUrl);
   await new Promise((resolve, reject) => {
     socket.addEventListener('open', resolve, { once: true });
@@ -146,6 +163,26 @@ async function openApp(label) {
     powershell(adapter);
   }
   passed(label + ' native GUI', { pid: child.pid, url: target.url, viewport: size });
+}
+
+function saveLaunchEvidence(label) {
+  const script = [
+    '$ErrorActionPreference="Stop"',
+    '$appId=' + child.pid,
+    '$process=Get-Process -Id $appId -ErrorAction SilentlyContinue',
+    '$browser=@(Get-CimInstance Win32_Process -Filter "Name = \'msedgewebview2.exe\'" | Where-Object { $_.ParentProcessId -eq $appId })',
+    '$listeners=@(Get-NetTCPConnection -ErrorAction SilentlyContinue | Where-Object { $_.LocalPort -eq ' + debugPort + ' })',
+    '$diagnostic=@{appId=$appId;mainWindow=[string]$process.MainWindowHandle;title=$process.MainWindowTitle;browser=@($browser | ForEach-Object { @{id=$_.ProcessId;hasDebugPort=$_.CommandLine.Contains("--remote-debugging-port=");hasCustomProfile=$_.CommandLine.Contains("inline-phase2-webview")} });listeners=@($listeners | Select-Object LocalAddress,LocalPort,State)}',
+    '$diagnostic | ConvertTo-Json -Depth 7 -Compress',
+  ].join('\n');
+  try {
+    state.launchFailure = {
+      label, hasDatabase: existsSync(database), hasProfile: existsSync(profile),
+      exitCode: child.exitCode, windows: JSON.parse(powershell(script)),
+    };
+  } catch (error) {
+    state.launchEvidenceError = String(error);
+  }
 }
 
 async function closeApp() {
@@ -434,7 +471,10 @@ try {
   await capture('03-after-restart-and-cover');
   passed('Restart and real same-package reinstall preserved the notice decision');
 } catch (error) {
-  state.failure = { message: String(error), stack: error.stack, cause: String(error.cause ?? '') };
+  state.failure = {
+    message: String(error), stack: error.stack, cause: String(error.cause ?? ''),
+    diagnosticCode: error.cause?.cause?.code,
+  };
   if (page) {
     try { await capture('failure'); } catch { /* retain the primary failure */ }
   }
