@@ -139,6 +139,11 @@ function Delete-GuiWork([string]$anchor,[long]$id,[string]$source){
     } while([DateTime]::UtcNow -lt $limit)
     throw "The real GUI did not void its selected $source event"
 }
+function Reopen-AfterVoid([int]$count){
+    Wait-Lab {(Get-Texts) -notcontains '事项时间线'} 10 'the original detail refresh did not finish'
+    Open-Matter $primary
+    Wait-Lab {@(Get-Texts | Where-Object {$_ -match '（已作废）'}).Count -eq $count} 12 'native timeline did not show the exact void markers'
+}
 function Restore-GuiBackup([string]$filename){
     $node=Get-WebControl $gui.Id ('^'+[regex]::Escape($filename)+'$') 'Text'
     $walker=[Windows.Automation.TreeWalker]::ControlViewWalker
@@ -253,8 +258,10 @@ try{
     $manualId=($result.before.events | Where-Object source -eq 'manual').id
     $quickId=($result.before.events | Where-Object source -eq 'quick_action').id
     Delete-GuiWork '^复核合成回执，待签发$' $manualId 'manual'
+    Reopen-AfterVoid 1
+    Take-GuiEvidence 'after-first-void'
     Delete-GuiWork '^快捷处理' $quickId 'quick action'
-    Wait-Lab {@(Get-Texts | Where-Object {$_ -match '（已作废）'}).Count -eq 2} 10 'native timeline did not show two exact void markers'
+    Reopen-AfterVoid 2
     $result.after=Read-Activity $primary
     $actualVoids=@($result.after.events | Where-Object voided_at | ForEach-Object id | Sort-Object)
     $expectedVoids=@(@($manualId,$quickId) | Sort-Object)
