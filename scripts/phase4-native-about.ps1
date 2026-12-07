@@ -157,19 +157,24 @@ function Set-NarrowWindow {
 }
 function Set-AppScale([int]$index){
     Click-InstalledGui $gui.Id '^软件设置$'
-    $control=Get-WebControl $gui.Id '^界面大小$' 'ComboBox'
-    Focus-VerifiedProduct $gui.Id
-    $control.SetFocus()
-    Start-Sleep -Milliseconds 250
-    [Windows.Forms.SendKeys]::SendWait('{F4}{HOME}'+('{DOWN}'*$index)+'{ENTER}')
     $expected=(100+$index*10).ToString()
     $database=Join-Path $env:APPDATA 'in-line/inline.db'
     $readScale=@'
 const { DatabaseSync } = require("node:sqlite");
 const db = new DatabaseSync(process.argv[1], { readOnly: true });
-console.log(db.prepare("SELECT value FROM settings WHERE key='ui_scale'").get()?.value ?? "");
+console.log(db.prepare("SELECT value FROM settings WHERE key='ui_scale'").get()?.value ?? "100");
 db.close();
 '@
+    for($attempt=0;$attempt -lt 8;$attempt++){
+        $saved=[int](node -e $readScale $database)
+        if($saved -eq [int]$expected){break}
+        $control=Get-WebControl $gui.Id '^界面大小$' 'ComboBox'
+        Focus-VerifiedProduct $gui.Id
+        $control.SetFocus()
+        Start-Sleep -Milliseconds 250
+        [Windows.Forms.SendKeys]::SendWait($(if($saved -lt [int]$expected){'{DOWN}'}else{'{UP}'}))
+        Start-Sleep -Milliseconds 850
+    }
     Wait-Lab {(node -e $readScale $database) -ceq $expected} 14 "The actual app setting did not persist $expected percent."
     Show-About
     $result.scales+=@{selected=$expected;window=(Test-AboutScroll "app-scale-$expected")}
@@ -316,9 +321,10 @@ try {
     Set-NarrowWindow
     $first=Test-AboutScroll 'native-minimum'
     $result.dpi+=$first
+    Test-RealDpi $first.dpi
+    Set-NarrowWindow
     foreach($index in 1..5){Set-AppScale $index}
     Set-AppScale 0
-    Test-RealDpi $first.dpi
     Exit-FromTray $gui
     $gui=$null
 } catch {
