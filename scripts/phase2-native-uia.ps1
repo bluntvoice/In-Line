@@ -26,10 +26,15 @@ $source = [Management.Automation.Language.Parser]::ParseFile($original, [ref]$to
 if ($errors) { throw 'The original native helper did not parse.' }
 $helpers = @('Assert-Lab','Start-LabProgram','Wait-Lab','Window-List','Get-ProductWindow','Get-ReadyMainWindow',
     'Get-WebControl','Invoke-LabControl','Focus-VerifiedProduct','Click-InstalledGui','Describe-ProductControls',
-    'Find-TrayControl','Find-ProductQuitMenu','Exit-FromTray','Save-WizardSnapshot')
+    'Find-TrayControl','Find-ProductQuitMenu','Exit-FromTray','Save-WizardSnapshot','Read-Hash',
+    'Seed-SyntheticAuthorization','Initialize-Mcp','Probe-Mcp','Invoke-McpTool','Close-Mcp')
 $bootstrap = foreach ($statement in $source.EndBlock.Statements) {
     if ($statement -is [Management.Automation.Language.FunctionDefinitionAst] -and $statement.Name -cin $helpers) {
-        $statement.Extent.Text
+        if ($statement.Name -ceq 'Seed-SyntheticAuthorization') {
+            $statement.Extent.Text.Replace('海运业务部','综合业务部').Replace('write=$true','write=$false')
+        } else {
+            $statement.Extent.Text
+        }
     } elseif ($statement -is [Management.Automation.Language.PipelineAst] -and
         $statement.PipelineElements.Count -eq 1 -and
         $statement.PipelineElements[0] -is [Management.Automation.Language.CommandAst] -and
@@ -49,6 +54,7 @@ $appPath = Join-Path $install 'in-line.exe'
 $database = Join-Path $env:APPDATA 'in-line/inline.db'
 $checks = [Collections.Generic.List[object]]::new()
 $processes = [Collections.Generic.List[object]]::new()
+$clients = [Collections.Generic.List[object]]::new()
 $result = @{scenario=$env:HISTORY;driver=$env:GITHUB_SHA;candidate=$candidate;checks=$checks;processes=$processes;image=$env:ImageVersion;failure=$null}
 $gui = $null
 $title = '核对合同补正材料'
@@ -212,6 +218,7 @@ function Restore-FromCard([string]$filename) {
     Invoke-LabControl $restore
     $script:backupConfirmation=$null
     Wait-Lab {
+        if ((Get-Names -All) -contains '备份数据已成功导入') { return $true }
         foreach($window in (Window-List)){
             if($window.Current.ProcessId -ne $gui.Id -or $window.Current.IsOffscreen){continue}
             $controls=$window.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)
@@ -223,8 +230,8 @@ function Restore-FromCard([string]$filename) {
             if($script:backupConfirmation){return $true}
         }
         return $false
-    } 12 'actual merge confirmation did not expose its affirmative control'
-    Invoke-LabControl $script:backupConfirmation
+    } 18 'the backup action exposed neither confirmation nor a real merge receipt'
+    if ($script:backupConfirmation) { Invoke-LabControl $script:backupConfirmation }
     Wait-Lab { (Get-Names -All) -contains '备份数据已成功导入' } 22 'backup merge did not report success'
 }
 function Test-RepeatedRestore {
@@ -236,10 +243,48 @@ function Test-RepeatedRestore {
     $sourceHash=(Get-FileHash -LiteralPath $source.FullName).Hash
     $databaseHash=(Invoke-Fixture 'snapshot').logHash
     foreach($trial in 1..2){
+        $previous = @(Get-ChildItem -LiteralPath $folder -File -Filter '*-before-restore.db' | ForEach-Object Name)
+        if ((Get-Names -All) -contains '备份数据已成功导入') {
+            Click-InstalledGui $gui.Id '^关闭通知$'
+            Wait-Lab { (Get-Names -All) -notcontains '备份数据已成功导入' } 8 'prior merge receipt did not close'
+            Start-Sleep -Milliseconds 1100
+        }
         Restore-FromCard $source.Name
-        Assert-Lab ((Invoke-Fixture 'snapshot').logHash -ceq $databaseHash -and
+        $new = @(Get-ChildItem -LiteralPath $folder -File -Filter '*-before-restore.db' | Where-Object Name -cnotin $previous)
+        Assert-Lab ($new.Count -eq 1 -and (Invoke-Fixture 'snapshot').logHash -ceq $databaseHash -and
             (Get-FileHash -LiteralPath $source.FullName).Hash -ceq $sourceHash) "native restore $trial preserved source and exact tagged log history"
         $result["restore-$trial"] = Save-WizardSnapshot (Get-ProductWindow $gui.Id) "backup-restore-$trial"
+    }
+}
+function Test-InstalledHistoryScope {
+    Exit-FromTray $gui
+    $script:gui = $null
+    $grant = Seed-SyntheticAuthorization
+    $script:gui = Start-Application 'restricted-mcp-host'
+    $client = Probe-Mcp (Join-Path $install 'in-line-mcp.exe') 81 $grant
+    try {
+        $client.StandardInput.WriteLine('{"jsonrpc":"2.0","method":"notifications/initialized"}')
+        $client.StandardInput.Flush()
+        $capabilities=Invoke-McpTool $client 82 'get_capabilities' @{}
+        Assert-Lab ($capabilities.permissions.regularRead -and !$capabilities.permissions.write -and
+            !$capabilities.permissions.fullRead -and $capabilities.scope.departments -contains '综合业务部' -and
+            $capabilities.mcpVersion -eq 1 -and $capabilities.schemaVersion -eq 16 -and
+            @($capabilities.tools).Count -eq 16) 'installed MCP negotiated the real restricted v1 contract'
+        $history=Invoke-McpTool $client 83 'query_task_history' @{taskId=87101;limit=60}
+        $items=@($history.items)
+        Assert-Lab ($items.Count -gt 0 -and @($items | Where-Object kind -in @('work','queue')).Count -gt 0 -and
+            @($items | Where-Object { $_.PSObject.Properties.Name -contains 'operationId' }).Count -eq 0 -and
+            (ConvertTo-Json $history -Compress -Depth 15) -notmatch '收到补正材料|拟提交复核|复核通过') 'installed MCP returns original structured history with projected text protected'
+        $outside=@{jsonrpc='2.0';id=84;method='tools/call';params=@{name='query_task_history';arguments=@{taskId=87102}}}
+        $client.StandardInput.WriteLine(($outside | ConvertTo-Json -Compress -Depth 10))
+        $client.StandardInput.Flush()
+        $pending=$client.StandardOutput.ReadLineAsync()
+        Assert-Lab ($pending.Wait(25000)) 'installed MCP completed the foreign-scope request'
+        $reply=$pending.Result | ConvertFrom-Json
+        Assert-Lab ($reply.id -eq 84 -and $reply.result.structuredContent.error.code -eq 'not_found') 'installed MCP scope did not reveal the other synthetic matter'
+        $result.scope=@{count=$items.Count;kinds=@($items.kind | Sort-Object -Unique);denied=$reply.result.structuredContent.error.code}
+    } finally {
+        Close-Mcp $client
     }
 }
 function Test-FreshCreation {
@@ -323,6 +368,7 @@ try {
         Select-Task $title $note
         Test-CurrentRounds
         if ($env:HISTORY -eq 'v15') { Test-RepeatedRestore }
+        if ($env:HISTORY -eq 'v16') { Test-InstalledHistoryScope }
     }
     Exit-FromTray $gui
     $gui = $null
@@ -340,6 +386,7 @@ try {
     throw
 } finally {
     $result | ConvertTo-Json -Depth 40 | Set-Content -LiteralPath "$OutputDirectory/results.json" -Encoding UTF8
+    foreach($client in $clients){ Close-Mcp $client }
     if ($gui -and !$gui.HasExited -and $gui.Path -ceq $appPath) {
         $gui.Kill()
         [void]$gui.WaitForExit(10000)
