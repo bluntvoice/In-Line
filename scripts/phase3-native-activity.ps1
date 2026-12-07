@@ -172,9 +172,22 @@ function Test-CrossDatabaseRestore {
     Click-InstalledGui $gui.Id '^软件设置$'
     Click-InstalledGui $gui.Id '^立即备份$'
     $folder=Join-Path $activityDataRoot 'backups'
-    Wait-Lab {@(Get-ChildItem -LiteralPath $folder -File -Filter '*-manual.db').Count -eq 1} 12 'actual backup file is required'
-    $snapshot=Get-ChildItem -LiteralPath $folder -File -Filter '*-manual.db'
-    $digest=(Get-FileHash -LiteralPath $snapshot.FullName).Hash
+    $script:sealedBackup=$null
+    Wait-Lab {
+        $files=@(Get-ChildItem -LiteralPath $folder -File -Filter '*-manual.db')
+        if($files.Count -ne 1){return $false}
+        try {
+            $stream=[IO.File]::Open($files[0].FullName,'Open','Read','Read')
+            try{$sha=(Get-FileHash -InputStream $stream).Hash}finally{$stream.Dispose()}
+            if($sha -cmatch '^[0-9A-F]{64}$'){
+                $script:sealedBackup=@{file=$files[0];digest=$sha}
+                return $true
+            }
+        } catch [System.IO.IOException] {}
+        $false
+    } 18 'actual backup file was not ready to read'
+    $snapshot=$script:sealedBackup.file
+    $digest=$script:sealedBackup.digest
     Exit-FromTray $gui
     $script:gui=$null
     $db=Join-Path $activityDataRoot 'inline.db'
