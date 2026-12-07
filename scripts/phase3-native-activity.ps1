@@ -212,16 +212,30 @@ function Test-CrossDatabaseRestore {
     }
     Assert-Lab ($result.sourcePreservation.file -contains 'inline.db') 'the source database and any SQLite companion files are isolated together'
     $script:gui=Start-Gui 'distinct-restore-target'
-    Add-GuiMatter '审核原始台账'
-    Open-Matter '审核原始台账'
-    Click-InstalledGui $gui.Id '^本轮已处理$'
+    $existing='审核原始台账'
+    Add-GuiMatter $existing
+    $maxSourceId=($result.after.events.id | Measure-Object -Maximum).Maximum
+    for ($round=1; $round -le $maxSourceId; $round++){
+        Open-Matter $existing
+        Click-InstalledGui $gui.Id '^本轮已处理$'
+        Wait-Lab {(Get-Texts) -notcontains '事项时间线'} 10 'the target detail refresh did not finish'
+        if($round -eq 1){Click-InstalledGui $gui.Id '^暂缓事项'}
+    }
+    $result.restoreTargetBefore=Read-Activity $existing
+    Assert-Lab ($result.restoreTargetBefore.events.Count -eq $maxSourceId -and
+        ($result.restoreTargetBefore.events.id | Measure-Object -Maximum).Maximum -ge $maxSourceId) 'the destination has actual work events occupying the source ID range'
     Click-InstalledGui $gui.Id '^软件设置$'
     Restore-GuiBackup $snapshot.Name
     Assert-Lab ((Get-FileHash -LiteralPath $snapshot.FullName).Hash -ceq $digest) 'native restore preserved the exact source backup'
     $result.restored=Read-Activity $primary
     $result.restoreReceiptText=@(Get-Texts | Where-Object {$_ -match '^新增 .*项，合并 .*项'})
-    Assert-Lab ($result.restored.events.Count -eq 3 -and @($result.restored.events | Where-Object voided_at).Count -eq 2 -and
-        (($result.restored.events.id -join ',') -cne ($result.after.events.id -join ','))) 'different target remapped activity IDs and preserved active versus voided results'
+    Assert-Lab ($result.restored.events.Count -eq 3 -and
+        ($result.restored.events.id | Measure-Object -Minimum).Minimum -gt $maxSourceId) 'different target remapped all source activity IDs'
+    foreach($original in $result.after.events){
+        $matches=@($result.restored.events | Where-Object {$_.source -ceq $original.source -and
+            $_.handled_at -ceq $original.handled_at -and $_.voided_at -ceq $original.voided_at -and $_.note -ceq $original.note})
+        Assert-Lab ($matches.Count -eq 1) "restore retained the correct state, content and time for source $($original.source)"
+    }
     Click-InstalledGui $gui.Id '^暂缓事项'
     Open-Matter $primary
     Wait-Lab {@(Get-Texts | Where-Object {$_ -match '（已作废）'}).Count -eq 2} 12 'restored native timeline did not reconnect its voided originals'
