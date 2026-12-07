@@ -190,12 +190,27 @@ function Test-CrossDatabaseRestore {
     $digest=$script:sealedBackup.digest
     Exit-FromTray $gui
     $script:gui=$null
-    $db=Join-Path $activityDataRoot 'inline.db'
-    $frozen=Join-Path $lab 'isolated-original-inline.db'
-    Assert-Lab ((Resolve-Path -LiteralPath $db).Path -ceq [IO.Path]::GetFullPath($db) -and
-        !(Test-Path -LiteralPath "$db-wal") -and !(Test-Path -LiteralPath "$db-shm") -and
-        !(Test-Path -LiteralPath $frozen)) 'synthetic source database can be preserved after the clean exit'
-    Move-Item -LiteralPath $db -Destination $frozen
+    $originalRoot=(Resolve-Path -LiteralPath $activityDataRoot).Path
+    $expectedRoot=Join-Path (Resolve-Path -LiteralPath $env:APPDATA).Path 'in-line'
+    $frozen=Join-Path $lab 'original-synthetic-database'
+    Assert-Lab ($originalRoot -ieq $expectedRoot -and
+        !((Get-Item -LiteralPath $originalRoot).Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+        !(Test-Path -LiteralPath $frozen) -and
+        !(Get-Process -Name 'in-line','in-line-cli','in-line-mcp' -ErrorAction SilentlyContinue)) 'verified synthetic root and stopped installed processes'
+    [void][IO.Directory]::CreateDirectory($frozen)
+    $result.sourcePreservation=@()
+    foreach($filename in @('inline.db','inline.db-wal','inline.db-shm')){
+        $live=Join-Path $originalRoot $filename
+        if (!(Test-Path -LiteralPath $live -PathType Leaf)){continue}
+        $file=Get-Item -LiteralPath $live
+        Assert-Lab ($file.FullName -ieq $live -and !($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) "verified synthetic component $filename"
+        $originalDigest=(Get-FileHash -LiteralPath $live).Hash
+        $preserved=Join-Path $frozen $filename
+        Move-Item -LiteralPath $live -Destination $preserved
+        Assert-Lab (!(Test-Path -LiteralPath $live) -and (Get-FileHash -LiteralPath $preserved).Hash -ceq $originalDigest) "preserved synthetic component $filename"
+        $result.sourcePreservation+=@{file=$filename;sha256=$originalDigest}
+    }
+    Assert-Lab ($result.sourcePreservation.file -contains 'inline.db') 'the source database and any SQLite companion files are isolated together'
     $script:gui=Start-Gui 'distinct-restore-target'
     Add-GuiMatter '审核原始台账'
     Open-Matter '审核原始台账'
