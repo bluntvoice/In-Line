@@ -167,8 +167,12 @@ function Test-CurrentRounds {
     $edited = (Invoke-Fixture 'snapshot').rows | Where-Object id -eq $first.id | Select-Object -First 1
     Assert-Lab ($edited.content -ceq $revised -and $edited.created_at -ceq $first.created_at -and !$edited.operation_id) 'GUI note edit retained note identity and time'
     Click-InstalledGui $gui.Id '^本轮已处理$'
+    Click-InstalledGui $gui.Id '^暂缓事项'
+    Select-Task $title $revised
     Click-InstalledGui $gui.Id '^加入今日队列$'
     Click-InstalledGui $gui.Id '^确认加入$'
+    Click-InstalledGui $gui.Id '^待办队列'
+    Select-Task $title $revised
     Click-InstalledGui $gui.Id '^本轮已处理$'
     Click-InstalledGui $gui.Id '^暂缓事项'
     Select-Task $title $revised
