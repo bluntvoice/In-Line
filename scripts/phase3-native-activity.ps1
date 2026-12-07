@@ -36,7 +36,7 @@ if(@($bootstrap).Count -ne $helpers.Count+2){throw 'Existing native helper shape
 $lab=Join-Path $env:RUNNER_TEMP ('inline-phase3-'+[guid]::NewGuid().ToString('N'))
 $install=Join-Path $lab 'install'
 $app=Join-Path $install 'in-line.exe'
-$home=Join-Path $env:APPDATA 'in-line'
+$activityDataRoot=Join-Path $env:APPDATA 'in-line'
 $checks=[Collections.Generic.List[object]]::new()
 $processes=[Collections.Generic.List[object]]::new()
 $clients=[Collections.Generic.List[object]]::new()
@@ -117,9 +117,9 @@ function Delete-GuiWork([string]$anchor,[long]$id,[string]$source){
     $walker=[Windows.Automation.TreeWalker]::ControlViewWalker
     $button=$null
     for($n=0;$n -lt 6 -and $node -and !$button;$n++){
-        $matches=@($node.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition) |
+        $deleteButtons=@($node.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition) |
             Where-Object {$_.Current.Name -ceq '删除办理记录' -and $_.Current.ControlType.ProgrammaticName -ceq 'ControlType.Button'})
-        if($matches.Count -eq 1){$button=$matches[0]}else{$node=$walker.GetParent($node)}
+        if($deleteButtons.Count -eq 1){$button=$deleteButtons[0]}else{$node=$walker.GetParent($node)}
     }
     Assert-Lab ($null -ne $button) "found the native delete control belonging to $source"
     Invoke-LabControl $button
@@ -166,13 +166,13 @@ function Restore-GuiBackup([string]$filename){
 function Test-CrossDatabaseRestore {
     Click-InstalledGui $gui.Id '^软件设置$'
     Click-InstalledGui $gui.Id '^立即备份$'
-    $folder=Join-Path $home 'backups'
+    $folder=Join-Path $activityDataRoot 'backups'
     Wait-Lab {@(Get-ChildItem -LiteralPath $folder -File -Filter '*-manual.db').Count -eq 1} 12 'actual backup file is required'
     $snapshot=Get-ChildItem -LiteralPath $folder -File -Filter '*-manual.db'
     $digest=(Get-FileHash -LiteralPath $snapshot.FullName).Hash
     Exit-FromTray $gui
     $script:gui=$null
-    $db=Join-Path $home 'inline.db'
+    $db=Join-Path $activityDataRoot 'inline.db'
     $frozen=Join-Path $lab 'isolated-original-inline.db'
     Assert-Lab ((Resolve-Path -LiteralPath $db).Path -ceq [IO.Path]::GetFullPath($db) -and
         !(Test-Path -LiteralPath "$db-wal") -and !(Test-Path -LiteralPath "$db-shm") -and
@@ -206,7 +206,7 @@ function Test-CrossDatabaseRestore {
 try{
     Assert-Lab ([Environment]::UserInteractive -and (Get-Process -Id $PID).SessionId -gt 0 -and
         !(Get-Process -Name 'in-line','in-line-mcp','in-line-cli' -ErrorAction SilentlyContinue) -and
-        !(Test-Path -LiteralPath $home) -and !(Test-Path -LiteralPath (Join-Path $env:USERPROFILE '.in-line'))) 'fresh isolated Windows desktop'
+        !(Test-Path -LiteralPath $activityDataRoot) -and !(Test-Path -LiteralPath (Join-Path $env:USERPROFILE '.in-line'))) 'fresh isolated Windows desktop'
     [void][IO.Directory]::CreateDirectory($lab)
     $wizard=Start-LabProgram $proof.installer @('/S',"/D=$install") 'install' $lab
     Assert-Lab ($wizard.WaitForExit(120000) -and $wizard.ExitCode -eq 0) 'actual candidate NSIS installed'
