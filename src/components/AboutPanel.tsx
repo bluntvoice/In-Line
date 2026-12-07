@@ -2,6 +2,7 @@ import { useEffect,useRef,useState } from "react";
 import { CheckCircle2,Copy,ExternalLink,RefreshCw,UserRound } from "lucide-react";
 import { api } from "../api";
 import {UPDATE_BUTTONS} from "../lib/update-ui";
+import AboutChangelog from "./AboutChangelog";
 
 const REPOSITORY = "https://github.com/bluntvoice/In-Line";
 
@@ -47,6 +48,7 @@ export default function AboutPanel({ version,onCopy }: Props) {
       <div><dt><ExternalLink size={17}/>GitHub 开源地址</dt><dd><code>{REPOSITORY}</code><button type="button" onClick={()=>void onCopy(REPOSITORY)}><Copy size={15}/>复制地址</button></dd></div>
       <div><dt><CheckCircle2 size={17}/>软件版本</dt><dd><span className="about-version-value"><span>{displayVersion}</span>{message&&<small>{message}</small>}</span><button type="button" disabled={checking} onClick={()=>void checkUpdate()}><RefreshCw size={15} className={checking?"spinning":""}/>{buttonText}</button></dd></div>
     </dl>
+    <AboutChangelog version={version}/>
     <p className="about-license">本项目依据 GNU General Public License v3.0 开源。</p>
   </section>;
 }
