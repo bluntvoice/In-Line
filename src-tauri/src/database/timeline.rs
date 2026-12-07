@@ -131,6 +131,7 @@ pub(super) fn legacy_type(raw: &str) -> Option<(&str, &str)> {
 }
 
 pub(super) fn visible_log<'a>(raw: &'a str, stored: Option<&str>) -> (&'a str, Option<String>) {
+    let stored = stored.map(|value| work_link(value).map_or(value, |link| link.operation));
     let legacy = legacy_type(raw);
     let kind = legacy.map_or(raw, |(kind, _)| kind);
     if automatic(kind) {
@@ -149,6 +150,146 @@ pub(super) fn visible_log<'a>(raw: &'a str, stored: Option<&str>) -> (&'a str, O
         }
     }
     (kind, None)
+}
+
+const WORK_LINK: &str = "|work-event:v1:";
+
+// Use a portable identity for deduplication and the translated local event ID for validation.
+struct WorkLink<'a> {
+    operation: &'a str,
+    token: &'a str,
+    event_id: i64,
+}
+
+fn work_link(stored: &str) -> Option<WorkLink<'_>> {
+    let (operation, link) = stored.split_once(WORK_LINK)?;
+    if !operation.is_empty()
+        && !operation
+            .strip_prefix(OPERATION_PREFIX)
+            .is_some_and(valid_identity)
+    {
+        return None;
+    }
+    let (token, id) = link.split_once(':')?;
+    if token.len() != 32
+        || !token
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    let event_id: i64 = id.parse().ok()?;
+    (event_id >= 0 && id == event_id.to_string()).then_some(WorkLink {
+        operation,
+        token,
+        event_id,
+    })
+}
+
+fn linked_storage(operation: &str, token: &str, event_id: i64) -> String {
+    format!("{operation}{WORK_LINK}{token}:{event_id}")
+}
+
+pub(super) fn new_work_link(
+    connection: &Connection,
+    operation: Option<&str>,
+    event_id: i64,
+) -> Result<String, String> {
+    let token: String = connection
+        .query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))
+        .map_err(display_error)?;
+    Ok(linked_storage(
+        operation.unwrap_or_default(),
+        &token,
+        event_id,
+    ))
+}
+
+pub(super) fn void_audit_link(
+    connection: &Connection,
+    task_id: i64,
+    event_id: i64,
+) -> Result<Option<String>, String> {
+    let mut statement = connection
+        .prepare_cached(
+            "SELECT operation_id FROM task_logs
+             WHERE task_id=? AND log_type IN ('work','status') AND operation_id IS NOT NULL",
+        )
+        .map_err(display_error)?;
+    let mut rows = statement.query([task_id]).map_err(display_error)?;
+    let mut found = None;
+    while let Some(row) = rows.next().map_err(display_error)? {
+        let stored: String = row.get(0).map_err(display_error)?;
+        if let Some(link) = work_link(&stored).filter(|link| link.event_id == event_id) {
+            if found.is_some() {
+                return Ok(None);
+            }
+            found = Some(linked_storage("", link.token, event_id));
+        }
+    }
+    Ok(found)
+}
+
+pub(super) fn mark_work_links(
+    connection: &Connection,
+    task_id: i64,
+    entries: &mut [(TaskLog, Option<String>)],
+) -> Result<(), String> {
+    let mut matches: HashMap<i64, Vec<(String, usize)>> = HashMap::new();
+    for (index, (log, stored)) in entries.iter().enumerate() {
+        if !matches!(log.log_type.as_str(), "work" | "status")
+            && !(log.log_type == "audit" && log.content == "作废一条结构化处理活动")
+        {
+            continue;
+        }
+        if let Some(link) = stored
+            .as_deref()
+            .and_then(work_link)
+            .filter(|link| link.event_id > 0)
+        {
+            matches
+                .entry(link.event_id)
+                .or_default()
+                .push((link.token.to_owned(), index));
+        }
+    }
+    if matches.is_empty() {
+        return Ok(());
+    }
+    let mut statement = connection
+        .prepare_cached("SELECT id,voided_at IS NOT NULL FROM task_work_events WHERE task_id=?")
+        .map_err(display_error)?;
+    let events: HashMap<i64, bool> = statement
+        .query_map([task_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(display_error)?
+        .collect::<Result<_, _>>()
+        .map_err(display_error)?;
+    for (event_id, links) in matches {
+        let Some(is_voided) = events.get(&event_id) else {
+            continue;
+        };
+        let mut originals = links
+            .iter()
+            .filter(|(_, index)| entries[*index].0.log_type != "audit");
+        let Some((token, original)) = originals.next() else {
+            continue;
+        };
+        if originals.next().is_some() {
+            continue;
+        }
+        entries[*original].0.activity_display = Some(ActivityTimelineDisplay::Linked);
+        if !*is_voided || links.len() != 2 {
+            continue;
+        }
+        if let Some((_, audit)) = links
+            .iter()
+            .find(|(key, index)| key == token && index != original)
+        {
+            entries[*original].0.activity_display = Some(ActivityTimelineDisplay::Voided);
+            entries[*audit].0.activity_display = Some(ActivityTimelineDisplay::PairedVoidAudit);
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn has_unlinked_history(connection: &Connection) -> Result<bool, String> {
@@ -203,9 +344,15 @@ struct StoredLog {
 impl StoredLog {
     fn key(&self) -> Option<LogKey> {
         let (kind, operation) = visible_log(&self.raw_type, self.operation.as_deref());
+        let identity = self
+            .operation
+            .as_deref()
+            .and_then(work_link)
+            .map(|link| format!("work-event:{}", link.token))
+            .or(operation)?;
         Some((
             kind.to_owned(),
-            operation?,
+            identity,
             self.content.clone(),
             self.at.clone(),
         ))
@@ -352,13 +499,24 @@ pub(super) fn copy_for_restore(
     target: &Connection,
     source_id: i64,
     target_id: i64,
+    event_ids: &HashMap<i64, i64>,
 ) -> Result<(), String> {
     let mut existing = ExistingLogs::load(target, target_id)?;
     for log in stored_logs(source, source_id)? {
         if !existing.matches(&log, true) {
+            let operation = if let Some(link) = log.operation.as_deref().and_then(work_link) {
+                // A missing event must never bind to an unrelated row with the same integer ID.
+                Some(linked_storage(
+                    link.operation,
+                    link.token,
+                    event_ids.get(&link.event_id).copied().unwrap_or(0),
+                ))
+            } else {
+                log.operation
+            };
             target.execute(
                 "INSERT INTO task_logs(task_id,log_type,content,created_at,operation_id) VALUES(?,?,?,?,?)",
-                params![target_id, log.raw_type, log.content, log.at, log.operation],
+                params![target_id, log.raw_type, log.content, log.at, operation],
             ).map_err(display_error)?;
         }
     }

@@ -46,6 +46,167 @@ fn enqueue(id: i64) -> QueueInput {
 }
 
 #[test]
+fn voiding_keeps_exact_linked_rows_in_place_and_legacy_audits_independent() {
+    let _clock = TestClock::at("2026-12-07T09:00:00+08:00");
+    let root = fixture("void-line");
+    let db = Database::open_at(root.join("inline.db")).unwrap();
+    let task = db.save_task(sample("复核履约记录")).unwrap();
+    db.process_round(task.id).unwrap();
+    db.set_status(task.id, "waiting_confirmation".into())
+        .unwrap();
+    db.record_work_event(WorkEventInput {
+        task_id: task.id,
+        result_status: "processed".into(),
+        handled_at: now(),
+        note: "整理补充材料".into(),
+        sync_status: false,
+    })
+    .unwrap();
+    let legacy = db
+        .with_conn(|conn| {
+            record_work_event_on(
+                conn,
+                task.id,
+                "processed",
+                &now(),
+                &task.task_type,
+                "manual",
+                "旧历史",
+            )
+        })
+        .unwrap();
+    raw_log(&db, task.id, "work", "旧库没有办理关联", None);
+    let events = db.list_work_events(task.id).unwrap();
+    let quick = events
+        .iter()
+        .find(|item| item.source == "quick_action")
+        .unwrap();
+    let manual = events
+        .iter()
+        .find(|item| item.note == "整理补充材料")
+        .unwrap();
+    let originals = db.get_logs(task.id).unwrap();
+    assert_eq!(
+        originals
+            .iter()
+            .filter(|row| row.activity_display == Some(ActivityTimelineDisplay::Linked))
+            .count(),
+        3
+    );
+    assert!(db.void_work_event(quick.id, false).is_err());
+    db.void_work_event(manual.id, false).unwrap();
+    db.void_work_event(quick.id, true).unwrap();
+    db.void_work_event(legacy, true).unwrap();
+    assert!(db.void_work_event(quick.id, true).is_err());
+    assert_eq!(
+        db.list_work_events(task.id).unwrap()[0].source,
+        "status_change"
+    );
+    assert_eq!(db.get_task(task.id).unwrap().status, "waiting_confirmation");
+    let logs = db.get_logs(task.id).unwrap();
+    let unchanged_ids: Vec<_> = logs
+        .iter()
+        .filter(|row| row.log_type != "audit")
+        .map(|row| (row.id, row.created_at.as_str(), row.content.as_str()))
+        .collect();
+    assert_eq!(
+        unchanged_ids,
+        originals
+            .iter()
+            .map(|row| (row.id, row.created_at.as_str(), row.content.as_str()))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        logs.iter()
+            .filter(|row| row.activity_display == Some(ActivityTimelineDisplay::Voided))
+            .count(),
+        2
+    );
+    assert_eq!(
+        logs.iter()
+            .filter(|row| row.activity_display == Some(ActivityTimelineDisplay::PairedVoidAudit))
+            .count(),
+        2
+    );
+    assert_eq!(
+        logs.iter()
+            .filter(|row| row.log_type == "audit" && row.activity_display.is_none())
+            .count(),
+        1
+    );
+    let mcp = serde_json::to_string(&db.mcp_history(task.id, true, true, false).unwrap()).unwrap();
+    assert!(mcp.contains("作废一条结构化处理活动"));
+    assert!(!mcp.contains("work-event:v1") && !mcp.contains("activityDisplay"));
+}
+
+#[test]
+fn restore_translates_linked_activity_ids_without_changing_their_timeline_identity() {
+    let root = fixture("restore-void-line");
+    let source = Database::open_at(root.join("source/inline.db")).unwrap();
+    let item = source.save_task(sample("合成复核办理")).unwrap();
+    for note in ["已作废办理", "仍有效办理"] {
+        source
+            .record_work_event(WorkEventInput {
+                task_id: item.id,
+                result_status: "processed".into(),
+                handled_at: now(),
+                note: note.into(),
+                sync_status: false,
+            })
+            .unwrap();
+    }
+    let old = source.list_work_events(item.id).unwrap();
+    let old_active_id = old[0].id;
+    source.void_work_event(old[1].id, true).unwrap();
+    let backup = source.create_backup("manual").unwrap();
+    let target = Database::open_at(root.join("target/inline.db")).unwrap();
+    let occupied = target.save_task(sample("其他事项")).unwrap();
+    target.process_round(occupied.id).unwrap();
+    assert_eq!(
+        target
+            .restore_backup(backup.path.clone())
+            .unwrap()
+            .added_tasks,
+        1
+    );
+    assert_eq!(
+        target
+            .restore_backup(backup.path.clone())
+            .unwrap()
+            .added_tasks,
+        0
+    );
+    let restored = target
+        .list_tasks(TaskView::Queue)
+        .unwrap()
+        .into_iter()
+        .find(|value| value.title == item.title)
+        .unwrap();
+    let active = target.list_work_events(restored.id).unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].note, "仍有效办理");
+    assert_ne!(active[0].id, old_active_id);
+    let logs = target.get_logs(restored.id).unwrap();
+    assert_eq!(
+        logs.iter()
+            .filter(|row| row.activity_display == Some(ActivityTimelineDisplay::Voided))
+            .count(),
+        1
+    );
+    target.void_work_event(active[0].id, true).unwrap();
+    assert_eq!(
+        target
+            .get_logs(restored.id)
+            .unwrap()
+            .iter()
+            .filter(|row| row.activity_display == Some(ActivityTimelineDisplay::Voided))
+            .count(),
+        2
+    );
+    assert_eq!(target.list_work_events(occupied.id).unwrap().len(), 1);
+}
+
+#[test]
 fn upgrade_notice_only_detects_unlinked_history_in_an_existing_database() {
     let root = fixture("upgrade-notice");
     let fresh = Database::open_root(root.clone()).unwrap();

@@ -138,7 +138,7 @@ fn matching_conflicts(
             task.id,
             candidate.id,
             remap_note.as_deref(),
-        )? && copy_linked_work_events(source, target, task.id, candidate.id, true)?
+        )? && copy_linked_work_events(source, target, task.id, candidate.id, true)?.is_some()
             && same_row_history(
                 source,
                 target,

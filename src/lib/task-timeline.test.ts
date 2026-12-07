@@ -9,6 +9,26 @@ const makeLog = (id: number, logType: string, content: string, operationId?: str
 });
 
 describe("task timeline", () => {
+  it("preserves the original work position and hides only the supported void audit", () => {
+    const work = { ...makeLog(5, "work", "已记录本轮处理，事项进入暂缓队列", "handled"), activityDisplay: "linked" } as const;
+    const logs = [
+      makeLog(7, "queue", "退出 2026-12-01 队列：04（本轮已处理）", "handled"),
+      makeLog(6, "note", "同一时段补正回执"),
+      work,
+      makeLog(4, "audit", "作废一条结构化处理活动"),
+    ];
+    const before = taskTimelineEntries(logs);
+    const after = taskTimelineEntries([
+      { ...makeLog(8, "audit", "作废一条结构化处理活动"), activityDisplay: "pairedVoidAudit" },
+      ...logs.map(log => log.id === work.id ? { ...log, activityDisplay: "voided" as const } : log),
+    ]);
+    expect(before.map(row => row.log.id)).toEqual([6, 5, 4]);
+    expect(after.map(row => row.log.id)).toEqual([6, 5, 4]);
+    expect(after[1].log.activityDisplay).toBe("voided");
+    expect(after[1].text).toBe(before[1].text);
+    expect(after[2].log.activityDisplay).toBeUndefined();
+  });
+
   it("shows reentry and a voided old number separately while hiding a proven processing exit", () => {
     const logs = [
       makeLog(8, "queue", "重新加入 2026-12-01 队列：04", "requeue"),

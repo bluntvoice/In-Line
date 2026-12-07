@@ -196,6 +196,14 @@ pub struct TaskInput {
     pub internal_notes: String,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ActivityTimelineDisplay {
+    Linked,
+    Voided,
+    PairedVoidAudit,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskLog {
@@ -206,6 +214,8 @@ pub struct TaskLog {
     pub created_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) activity_display: Option<ActivityTimelineDisplay>,
 }
 
 #[derive(Debug, Clone, Serialize)]

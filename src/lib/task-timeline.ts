@@ -47,7 +47,8 @@ function projectOperation(records: TaskLog[], projection: Map<TaskLog, string | 
   const exitReason = queue?.content.match(exitPattern)?.[1];
   const hasVoidedNumber = records.some(log => log.logType === "queue_number_voided");
   const combine = (first: TaskLog, second: TaskLog, text: string) => {
-    const ordered = records.indexOf(first) < records.indexOf(second) ? [first, second] : [second, first];
+    const atOriginal = first.activityDisplay === "linked" || first.activityDisplay === "voided";
+    const ordered = atOriginal || records.indexOf(first) < records.indexOf(second) ? [first, second] : [second, first];
     projection.set(ordered[0], text);
     projection.set(ordered[1], null);
   };
@@ -96,6 +97,6 @@ export function taskTimelineEntries(logs: TaskLog[]): TimelineEntry[] {
   for (const records of operations.values()) projectOperation(records, projection);
   return logs.flatMap(log => {
     const text = projection.get(log);
-    return text === null ? [] : [{ log, text: text ?? timelineLogText(log) }];
+    return text === null || log.activityDisplay === "pairedVoidAudit" ? [] : [{ log, text: text ?? timelineLogText(log) }];
   });
 }

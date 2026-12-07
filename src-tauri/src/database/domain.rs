@@ -110,23 +110,13 @@ pub(super) fn save_task_on(
                 input.internal_notes.trim(),stamp,started,completed,id]).map_err(display_error)?;
         if previous.status != input.status {
             add_status(&transaction, id, Some(&previous.status), &input.status, "")?;
-            add_log(
+            record_status_work_log(
                 &transaction,
                 id,
-                "status",
-                &format!("状态变更为：{}", input.status),
+                &input.status,
+                &stamp,
+                input.task_type.trim(),
             )?;
-            if is_work_event_status(&input.status) {
-                record_work_event_on(
-                    &transaction,
-                    id,
-                    &input.status,
-                    &stamp,
-                    input.task_type.trim(),
-                    "status_change",
-                    "",
-                )?;
-            }
             if is_deferred_status(&input.status)
                 || matches!(
                     input.status.as_str(),
@@ -398,18 +388,7 @@ pub(crate) fn set_status_on(
         )
         .map_err(display_error)?;
     add_status(transaction, id, Some(&task.status), &status, "")?;
-    add_log(transaction, id, "status", &format!("状态变更为：{status}"))?;
-    if is_work_event_status(&status) {
-        record_work_event_on(
-            transaction,
-            id,
-            &status,
-            &stamp,
-            &task.task_type,
-            "status_change",
-            "",
-        )?;
-    }
+    record_status_work_log(transaction, id, &status, &stamp, &task.task_type)?;
     if is_deferred_status(&status)
         || matches!(status.as_str(), "completed" | "cancelled" | "archived")
     {
@@ -425,6 +404,29 @@ pub(crate) fn set_status_on(
         clear_urgent_on(transaction, id, "事项已完成或进入暂缓队列")?;
     }
     Ok(())
+}
+fn record_status_work_log(
+    connection: &Connection,
+    task_id: i64,
+    status: &str,
+    stamp: &str,
+    task_type: &str,
+) -> Result<(), String> {
+    let content = format!("状态变更为：{status}");
+    if is_work_event_status(status) {
+        let event_id = record_work_event_on(
+            connection,
+            task_id,
+            status,
+            stamp,
+            task_type,
+            "status_change",
+            "",
+        )?;
+        add_work_log(connection, task_id, "status", &content, event_id)
+    } else {
+        add_log(connection, task_id, "status", &content)
+    }
 }
 pub(super) fn set_urgent_on(
     connection: &Connection,
@@ -533,7 +535,7 @@ pub(super) fn record_work_event_on_input(
         )
         .map_err(display_error)?;
     }
-    record_work_event_on(
+    let event_id = record_work_event_on(
         tx,
         input.task_id,
         &input.result_status,
@@ -542,11 +544,12 @@ pub(super) fn record_work_event_on_input(
         "manual",
         &input.note,
     )?;
-    add_log(
+    add_work_log(
         tx,
         input.task_id,
         "work",
         &format!("记录本次处理：{}", input.result_status),
+        event_id,
     )
 }
 pub(super) fn void_work_event_on(
@@ -589,7 +592,8 @@ pub(super) fn void_work_event_on(
         params![now(), task_id],
     )
     .map_err(display_error)?;
-    add_log(tx, task_id, "audit", "作废一条结构化处理活动")
+    let link = timeline::void_audit_link(tx, task_id, id)?;
+    insert_log(tx, task_id, "audit", "作废一条结构化处理活动", link)
 }
 
 // P4: original GUI transaction bodies, also used by atomic MCP batches.
@@ -1160,7 +1164,7 @@ pub(super) fn process_round_on_domain(connection: &Connection, id: i64) -> Resul
     }
     clear_urgent_on(tx, id, "事项进入暂缓队列")?;
     close_active_queue(tx, id, "本轮已处理")?;
-    record_work_event_on(
+    let event_id = record_work_event_on(
         tx,
         id,
         result_status,
@@ -1169,7 +1173,7 @@ pub(super) fn process_round_on_domain(connection: &Connection, id: i64) -> Resul
         "quick_action",
         "",
     )?;
-    add_log(tx, id, "work", "已记录本轮处理，事项进入暂缓队列")
+    add_work_log(tx, id, "work", "已记录本轮处理，事项进入暂缓队列", event_id)
 }
 
 pub(super) fn complete_round_on_domain(connection: &Connection, id: i64) -> Result<(), String> {

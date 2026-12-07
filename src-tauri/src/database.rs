@@ -1291,7 +1291,7 @@ fn complete_task_on(connection: &Connection, id: i64, reason: &str) -> Result<()
     clear_urgent_on(connection, id, "事项已完成")?;
     add_status(connection, id, Some(&task.status), "completed", reason)?;
     close_active_queue(connection, id, reason)?;
-    record_work_event_on(
+    let event_id = record_work_event_on(
         connection,
         id,
         "completed",
@@ -1300,7 +1300,7 @@ fn complete_task_on(connection: &Connection, id: i64, reason: &str) -> Result<()
         "quick_action",
         "",
     )?;
-    add_log(connection, id, "work", "本轮已完成，事项整体结束")
+    add_work_log(connection, id, "work", "本轮已完成，事项整体结束", event_id)
 }
 
 fn archive_task_on(connection: &Connection, id: i64, reason: &str) -> Result<bool, String> {
@@ -2483,6 +2483,26 @@ impl Database {
 }
 fn add_log(connection: &Connection, id: i64, kind: &str, content: &str) -> Result<(), String> {
     let operation = timeline::operation_id(connection, id, kind)?;
+    insert_log(connection, id, kind, content, operation)
+}
+fn add_work_log(
+    connection: &Connection,
+    task_id: i64,
+    kind: &str,
+    content: &str,
+    event_id: i64,
+) -> Result<(), String> {
+    let operation = timeline::operation_id(connection, task_id, kind)?;
+    let linked = timeline::new_work_link(connection, operation.as_deref(), event_id)?;
+    insert_log(connection, task_id, kind, content, Some(linked))
+}
+fn insert_log(
+    connection: &Connection,
+    id: i64,
+    kind: &str,
+    content: &str,
+    operation: Option<String>,
+) -> Result<(), String> {
     connection
         .execute(
             "INSERT INTO task_logs(task_id,log_type,content,created_at,operation_id) VALUES(?,?,?,?,?)",
@@ -2639,14 +2659,15 @@ impl Database {
     pub fn get_logs(&self, task_id: i64) -> Result<Vec<TaskLog>, String> {
         self.with_conn(|connection| {
             let mut statement=connection.prepare("SELECT id,task_id,log_type,content,created_at,operation_id FROM task_logs WHERE task_id=? ORDER BY created_at DESC,id DESC").map_err(display_error)?;
-            let rows=statement.query_map([task_id],|row| {
+            let mut rows=statement.query_map([task_id],|row| {
                 let raw: String = row.get(2)?;
                 let stored: Option<String> = row.get(5)?;
                 let (kind, operation_id) = timeline::visible_log(&raw, stored.as_deref());
-                Ok(TaskLog { id:row.get(0)?,task_id:row.get(1)?,log_type:kind.into(),content:row.get(3)?,created_at:row.get(4)?,operation_id })
+                Ok((TaskLog { id:row.get(0)?,task_id:row.get(1)?,log_type:kind.into(),content:row.get(3)?,created_at:row.get(4)?,operation_id,activity_display:None }, stored))
             })
-                .map_err(display_error)?.collect::<Result<Vec<_>,_>>().map_err(display_error);
-            rows
+                .map_err(display_error)?.collect::<Result<Vec<_>,_>>().map_err(display_error)?;
+            timeline::mark_work_links(connection, task_id, &mut rows)?;
+            Ok(rows.into_iter().map(|(log, _)| log).collect())
         })
     }
     pub fn add_log(&self, task_id: i64, content: String) -> Result<(), String> {
@@ -3172,7 +3193,21 @@ impl Database {
                     inserted_task_ids.insert(target_id);
                 }
 
-                timeline::copy_for_restore(&source, &transaction, source_task.id, target_id)?;
+                let event_ids = copy_linked_work_events(
+                    &source,
+                    &transaction,
+                    source_task.id,
+                    target_id,
+                    false,
+                )?
+                .ok_or("备份中的办理活动无法关联")?;
+                timeline::copy_for_restore(
+                    &source,
+                    &transaction,
+                    source_task.id,
+                    target_id,
+                    &event_ids,
+                )?;
                 for (table, columns) in [
                     ("status_history", STATUS_HISTORY_COLUMNS),
                     ("urgent_records", URGENT_HISTORY_COLUMNS),
@@ -3186,7 +3221,6 @@ impl Database {
                         target_id,
                     )?;
                 }
-                copy_linked_work_events(&source, &transaction, source_task.id, target_id, false)?;
                 if !plan.verified_conflicts.contains(&target_id) {
                     copy_queue_entries(&source, &transaction, &source_task, target_id, inserted)?;
                 }
@@ -3533,7 +3567,7 @@ fn copy_linked_work_events(
     source_task: i64,
     target_task: i64,
     compare_only: bool,
-) -> Result<bool, String> {
+) -> Result<Option<HashMap<i64, i64>>, String> {
     let columns = [
         "result_status",
         "handled_at",
@@ -3572,7 +3606,7 @@ fn copy_linked_work_events(
             )
             .map_err(display_error)?;
         if count != pending.len() {
-            return Ok(false);
+            return Ok(None);
         }
     }
     let mut translated = HashMap::<i64, i64>::new();
@@ -3618,7 +3652,7 @@ fn copy_linked_work_events(
             let target_id = if let Some(existing) = existing {
                 existing
             } else if compare_only {
-                return Ok(false);
+                return Ok(None);
             } else {
                 target.execute(&format!("INSERT INTO task_work_events(task_id,{},correction_of) VALUES({placeholders})",columns.join(",")),params_from_iter(values.iter())).map_err(display_error)?;
                 target.last_insert_rowid()
@@ -3628,13 +3662,13 @@ fn copy_linked_work_events(
         }
         if next.len() == count {
             if compare_only {
-                return Ok(false);
+                return Ok(None);
             }
             return Err("备份中的办理纠错关联不完整或存在循环，未合并业务数据".into());
         }
         pending = next;
     }
-    Ok(true)
+    Ok(Some(translated))
 }
 
 fn task_history_rows(
