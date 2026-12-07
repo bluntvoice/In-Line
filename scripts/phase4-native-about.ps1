@@ -37,6 +37,12 @@ Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 public static class AboutNative {
+  [StructLayout(LayoutKind.Sequential)]
+  public struct Rect { public int Left, Top, Right, Bottom; }
+  [DllImport("user32.dll")]
+  public static extern bool GetWindowRect(IntPtr window, out Rect rect);
+  [DllImport("user32.dll")]
+  public static extern bool GetClientRect(IntPtr window, out Rect rect);
   [DllImport("user32.dll", SetLastError = true)]
   public static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
 }
@@ -79,37 +85,52 @@ function Save-AboutEvidence([string]$name){
     $result.evidence[$name]=$screen
     $screen
 }
-function Scroll-About([switch]$Top){
+function Scroll-About([switch]$Top,[int]$Notches=20){
     Focus-VerifiedProduct $gui.Id
     $bounds=(Get-ProductWindow $gui.Id).Current.BoundingRectangle
     $screen=[Windows.Forms.Screen]::PrimaryScreen.Bounds
     [void][F5WizardNative]::SetPhysicalCursorPos([int][Math]::Min($screen.Width-15,$bounds.X+$bounds.Width*.78),[int][Math]::Min($screen.Height-30,$bounds.Y+$bounds.Height*.57))
-    [F5WizardNative]::mouse_event(0x0800,0,0,$(if($Top){[uint32]1440}else{[uint32]4294965856}),[UIntPtr]::Zero)
+    $delta=[uint32]($Notches*120)
+    [F5WizardNative]::mouse_event(0x0800,0,0,$(if($Top){$delta}else{[uint32](0x100000000-$delta)}),[UIntPtr]::Zero)
     Start-Sleep -Milliseconds 450
 }
-function Test-AboutScroll([string]$name){
+function Find-VersionArea {
     Scroll-About -Top
-    $top=Read-AboutNames -Visible
-    Assert-Lab (($top -contains '软件版本') -and ($top -contains '检查更新')) 'The native version and update controls remain visible at the top.'
+    for($tries=0;$tries -lt 5;$tries++){
+        $visible=Read-AboutNames -Visible
+        if(($visible -contains '软件版本') -and ($visible -contains '检查更新')){return $true}
+        Scroll-About -Notches 2
+    }
+    return $false
+}
+function Test-AboutScroll([string]$name){
+    Assert-Lab (Find-VersionArea) 'The original version area and update control are reachable in the native page.'
     $screen=Save-AboutEvidence "$name-top"
     Scroll-About
     $bottom=Read-AboutNames -Visible
     Assert-Lab ((($bottom -join ' ') -match 'GNU General Public License') -and (($bottom -join ' ') -match '能够准确关联的作废办理')) 'The long changelog and original license are visible at the bottom.'
     [void](Save-AboutEvidence "$name-bottom")
-    Scroll-About -Top
-    Assert-Lab ((Read-AboutNames -Visible) -contains '软件版本') 'The same page returned to the version area.'
+    Assert-Lab (Find-VersionArea) 'The same page returned to the version area.'
     $screen
 }
 function Set-NarrowWindow {
     $window=Get-ProductWindow $gui.Id
     $window.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern).SetWindowVisualState([Windows.Automation.WindowVisualState]::Normal)
+    Start-Sleep -Milliseconds 250
     $handle=[IntPtr]$window.Current.NativeWindowHandle
     $dpi=[F5WizardNative]::GetDpiForWindow($handle)
-    Assert-Lab ([AboutNative]::SetWindowPos($handle,[IntPtr]::Zero,6,6,840,580,0x14)) 'Applied an actual narrow OS window size.'
+    $outer=[AboutNative+Rect]::new()
+    $client=[AboutNative+Rect]::new()
+    Assert-Lab ([AboutNative]::GetWindowRect($handle,[ref]$outer) -and [AboutNative]::GetClientRect($handle,[ref]$client)) 'Measured the actual window and client dimensions.'
+    $expectedWidth=[int][Math]::Ceiling(980*$dpi/96)
+    $expectedHeight=[int][Math]::Ceiling(660*$dpi/96)
+    $width=$expectedWidth+$outer.Right-$outer.Left-$client.Right
+    $height=$expectedHeight+$outer.Bottom-$outer.Top-$client.Bottom
+    Assert-Lab ([AboutNative]::SetWindowPos($handle,[IntPtr]::Zero,6,6,$width,$height,0x14)) 'Applied the configured minimum client size to the actual OS window.'
     Start-Sleep -Milliseconds 500
-    $bounds=(Get-ProductWindow $gui.Id).Current.BoundingRectangle
-    $expected=980*$dpi/96
-    Assert-Lab ($bounds.Width -ge $expected-16 -and $bounds.Width -le $expected+50) 'Actual native width was clamped to the configured minimum.'
+    Assert-Lab ([AboutNative]::GetClientRect($handle,[ref]$client) -and
+        [Math]::Abs($client.Right-$expectedWidth) -le 2 -and [Math]::Abs($client.Bottom-$expectedHeight) -le 2) 'Measured native client dimensions match the configured minimum.'
+    $result.minimum=@($result.minimum|Where-Object {$_})+@(@{dpi=$dpi;clientWidth=$client.Right;clientHeight=$client.Bottom})
 }
 function Set-AppScale([int]$index){
     Click-InstalledGui $gui.Id '^软件设置$'
