@@ -43,6 +43,10 @@ public static class AboutNative {
   public static extern bool GetWindowRect(IntPtr window, out Rect rect);
   [DllImport("user32.dll")]
   public static extern bool GetClientRect(IntPtr window, out Rect rect);
+  [DllImport("user32.dll")]
+  public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+  [DllImport("dwmapi.dll")]
+  public static extern int DwmGetWindowAttribute(IntPtr window, uint attr, out Rect rect, uint size);
   [DllImport("user32.dll", SetLastError = true)]
   public static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
 }
@@ -81,7 +85,26 @@ function Save-AboutEvidence([string]$name){
     Focus-VerifiedProduct $gui.Id
     $window=Get-ProductWindow $gui.Id
     Describe-ProductControls $window $name
-    $screen=Save-WizardSnapshot $window $name
+    $handle=[IntPtr]$window.Current.NativeWindowHandle
+    $previous=[AboutNative]::SetThreadDpiAwarenessContext([IntPtr](-4))
+    if($previous -eq [IntPtr]::Zero){throw 'Could not request physical coordinates for evidence.'}
+    try{
+        $frame=[AboutNative+Rect]::new()
+        Assert-Lab ([AboutNative]::DwmGetWindowAttribute($handle,9,[ref]$frame,16) -eq 0) 'Read the real physical DWM frame.'
+        $display=[Windows.Forms.Screen]::FromHandle($handle).Bounds
+        $width=$frame.Right-$frame.Left
+        $height=$frame.Bottom-$frame.Top
+        Assert-Lab ($width -gt 0 -and $height -gt 0 -and $frame.Left -ge $display.Left -and $frame.Top -ge $display.Top -and
+            $frame.Right -le $display.Right -and $frame.Bottom -le $display.Bottom) 'The complete physical app frame fits inside the actual hosted display.'
+        $bitmap=[Drawing.Bitmap]::new($width,$height)
+        $graphics=[Drawing.Graphics]::FromImage($bitmap)
+        try{
+            $graphics.CopyFromScreen($frame.Left,$frame.Top,0,0,$bitmap.Size)
+            $bitmap.Save((Join-Path $OutputDirectory "$name.png"),[Drawing.Imaging.ImageFormat]::Png)
+        }finally{$graphics.Dispose();$bitmap.Dispose()}
+        $screen=@{file="$name.png";width=$width;height=$height;x=$frame.Left;y=$frame.Top;
+            dpi=[F5WizardNative]::GetDpiForWindow($handle);displayWidth=$display.Width;displayHeight=$display.Height}
+    }finally{[void][AboutNative]::SetThreadDpiAwarenessContext($previous)}
     $result.evidence[$name]=$screen
     $screen
 }
@@ -173,45 +196,72 @@ function Start-ProductOffline {
     }
     $result.offline=@{programs=@($app)+$browser;rules=@($rules);profiles=@(Get-NetFirewallProfile|Select-Object Name,Enabled)}
 }
-function Open-DisplaySettings {
+function Set-HostedScale([int]$percent){
     Start-Process 'ms-settings:display' -WindowStyle Normal
-    Wait-Lab {
-        $script:displayWindow=Window-List | Where-Object {$_.Current.Name -match '^(Settings|设置)$' -and !$_.Current.IsOffscreen} | Select-Object -First 1
-        $null -ne $displayWindow
-    } 14 'Windows Settings did not open in the hosted desktop.'
-    Start-Sleep -Seconds 2
-    $displayWindow
-}
-function Test-RealDpi([int]$currentDpi){
-    $settings=Open-DisplaySettings
-    $controls=@(Read-NativeControls $settings)
-    $controls|Select-Object name,type,id|ConvertTo-Json -Depth 4|Set-Content -LiteralPath "$OutputDirectory/display-settings-uia.json" -Encoding UTF8
-    [void](Save-WizardSnapshot $settings 'display-settings')
-    $picker=$controls|Where-Object {$_.type -ceq 'ControlType.ComboBox' -and ($_.id -match 'scal' -or $_.name -match '^Scale|缩放')}|Select-Object -First 1
-    if(!$picker){throw 'The hosted display settings do not expose a native scale control.'}
-    $expand=$null
-    if(!$picker.node.TryGetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern,[ref]$expand)){
-        throw 'Native scale control does not expose supported UI automation.'
-    }
+    $until=[DateTime]::UtcNow.AddSeconds(22)
+    $picker=$null
+    do{
+        foreach($window in (Window-List)){
+            try {
+                $state=$window.Current
+                if($state.IsOffscreen -or !$state.NativeWindowHandle){continue}
+                $owner=Get-Process -Id $state.ProcessId -ErrorAction SilentlyContinue
+                if(!$owner -or $owner.SessionId -ne $gui.SessionId -or $owner.ProcessName -notin 'SystemSettings','ApplicationFrameHost'){continue}
+                $controls=@(Read-NativeControls $window)
+                $picker=$controls|Where-Object {$_.type -ceq 'ControlType.ComboBox' -and
+                    ($_.id -match 'scale' -or $_.name -match 'scale|size of text|缩放')}|Select-Object -First 1
+                if($picker){
+                    $settings=$window
+                    [void][F5WizardNative]::SetForegroundWindow([IntPtr]$state.NativeWindowHandle)
+                    break
+                }
+            }catch [Windows.Automation.ElementNotAvailableException]{}
+        }
+        if(!$picker){Start-Sleep -Milliseconds 250}
+    } while(!$picker -and [DateTime]::UtcNow -lt $until)
+    if(!$picker){throw "Hosted Display Settings has no owned scale control for $percent percent."}
+    $controls|Select-Object name,type,id|ConvertTo-Json -Depth 4|Set-Content -LiteralPath "$OutputDirectory/display-settings-$percent-uia.json" -Encoding UTF8
+    $expand=$picker.node.GetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern)
     $expand.Expand()
-    Start-Sleep -Milliseconds 700
-    $expanded=@(Read-NativeControls $settings)
-    $expanded|Select-Object name,type,id|ConvertTo-Json -Depth 4|Set-Content -LiteralPath "$OutputDirectory/display-scale-options.json" -Encoding UTF8
-    $option=$expanded|Where-Object {$_.type -match 'ListItem|DataItem' -and $_.name -match '^(125|150|175)%' -and [int]$Matches[1]*96/100 -ne $currentDpi}|Select-Object -First 1
-    if(!$option){throw 'The hosted display driver offers no second real DPI scale.'}
-    $selection=$null
-    if($option.node.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern,[ref]$selection)){$selection.Select()}
-    else {Invoke-LabControl $option.node}
-    $result.dpiSetting=$option.name
+    Start-Sleep -Milliseconds 650
+    [Windows.Automation.Condition[]]$matching=@("$percent%","$percent% (Recommended)","$percent%（推荐）","$percent% (推荐)"|ForEach-Object {
+        [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$_)
+    })
+    $options=[Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.OrCondition]::new($matching))
+    $selected=$null
+    foreach($option in $options){
+        $state=$option.Current
+        $owner=Get-Process -Id $state.ProcessId -ErrorAction SilentlyContinue
+        if($owner -and $owner.ProcessName -in 'SystemSettings','ApplicationFrameHost' -and $owner.SessionId -eq $gui.SessionId -and !$state.IsOffscreen -and
+            $option.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern,[ref]$selected)){break}
+    }
+    if(!$selected){$expand.Collapse();throw "Hosted Display Settings lacks a selectable $percent percent scale."}
+    $selected.Select()
+    $expected=[int](96*$percent/100)
     Wait-Lab {
         $window=Get-ProductWindow $gui.Id
-        $window -and [F5WizardNative]::GetDpiForWindow([IntPtr]$window.Current.NativeWindowHandle) -ne $currentDpi
-    } 15 'The actual app HWND DPI did not change after the Windows Display setting.'
+        $window -and [F5WizardNative]::GetDpiForWindow([IntPtr]$window.Current.NativeWindowHandle) -eq $expected
+    } 15 "The actual app HWND did not report $expected DPI after the Windows Display setting."
     $settings.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern).Close()
-    Set-NarrowWindow
-    $second=Test-AboutScroll 'second-native-dpi'
-    Assert-Lab ($second.dpi -gt 0 -and $second.dpi -ne $currentDpi) 'Two distinct physical window DPI values were observed.'
-    $result.dpi+=$second
+}
+function Test-RealDpi([int]$currentDpi){
+    Assert-Lab ($currentDpi -eq 96) 'The baseline native HWND reports 96 DPI.'
+    try{
+        Set-HostedScale 125
+        $window=Get-ProductWindow $gui.Id
+        $window.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern).SetWindowVisualState([Windows.Automation.WindowVisualState]::Maximized)
+        Start-Sleep -Milliseconds 650
+        $second=Test-AboutScroll 'second-native-dpi'
+        $logicalWidth=[int]($second.width*96/$second.dpi)
+        Assert-Lab ($second.dpi -eq 120 -and $logicalWidth -le 980) 'The native 120 DPI window fit the small hosted display at its effective narrow width.'
+        $second.effectiveWidthAt96Dpi=$logicalWidth
+        $result.dpi+=$second
+    }finally{
+        $window=Get-ProductWindow $gui.Id
+        if($window -and [F5WizardNative]::GetDpiForWindow([IntPtr]$window.Current.NativeWindowHandle) -ne $currentDpi){
+            Set-HostedScale 100
+        }
+    }
 }
 
 try {
