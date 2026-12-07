@@ -218,7 +218,15 @@ try {
         ($names -join ' ') -notmatch 'v0\.4\.0') 'The native page had the author, current version and correct changelog heading order.'
     [Windows.Forms.Clipboard]::Clear()
     Click-InstalledGui $gui.Id '^复制地址$'
-    Wait-Lab {[Windows.Forms.Clipboard]::GetText() -ceq 'https://github.com/bluntvoice/In-Line'} 8 'Actual project address copy did not reach the clipboard.'
+    Wait-Lab {
+        try {
+            (Get-Clipboard -Raw -ErrorAction Stop) -ceq 'https://github.com/bluntvoice/In-Line'
+        } catch {
+            $result.clipboardTransientError=$_.Exception.Message
+            $false
+        }
+    } 12 'Actual project address copy did not reach the clipboard.'
+    $result.copiedAddress='https://github.com/bluntvoice/In-Line'
     [Windows.Forms.Clipboard]::Clear()
     [void](Test-AboutScroll 'normal')
     Start-ProductOffline
