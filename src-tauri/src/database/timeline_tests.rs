@@ -159,19 +159,21 @@ fn restore_translates_linked_activity_ids_without_changing_their_timeline_identi
     let old_active_id = old[0].id;
     source.void_work_event(old[1].id, true).unwrap();
     let backup = source.create_backup("manual").unwrap();
+    let original_digest = sha(Path::new(&backup.path));
     let target = Database::open_at(root.join("target/inline.db")).unwrap();
     let occupied = target.save_task(sample("其他事项")).unwrap();
     target.process_round(occupied.id).unwrap();
+    let imported = target.import_backup(backup.path.clone()).unwrap();
     assert_eq!(
         target
-            .restore_backup(backup.path.clone())
+            .restore_backup(imported.path.clone())
             .unwrap()
             .added_tasks,
         1
     );
     assert_eq!(
         target
-            .restore_backup(backup.path.clone())
+            .restore_backup(imported.path.clone())
             .unwrap()
             .added_tasks,
         0
@@ -204,6 +206,7 @@ fn restore_translates_linked_activity_ids_without_changing_their_timeline_identi
         2
     );
     assert_eq!(target.list_work_events(occupied.id).unwrap().len(), 1);
+    assert_eq!(sha(Path::new(&backup.path)), original_digest);
 }
 
 #[test]
