@@ -30,6 +30,37 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  phase3-activity:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'bluntvoice/In-Line' && github.ref == 'refs/heads/diagnostics/v050-f5-r1-phase3-20261207' && inputs.f5_package_run == '47744247138' && inputs.product_ref == '3be69c40749b253edd60d68840853aa9247858fa'
+    runs-on: windows-2025
+    timeout-minutes: 26
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+      - name: Verify exact Stage 3 installation artifact
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCT_REF: ${{ inputs.product_ref }}
+          BUILD_RUN: ${{ inputs.f5_package_run }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: ./scripts/phase3-verify-input.ps1
+      - name: Observe native activity voiding and its original timeline rows
+        shell: pwsh
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: ./scripts/phase3-native-activity.ps1
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: phase3-activity-acceptance-${{ github.run_attempt }}
+          path: phase3-evidence/**
+          if-no-files-found: error
+          retention-days: 14
   metadata-components:
     if: github.event_name == 'workflow_dispatch' && (inputs.f5_package_run == '' || (github.repository == 'bluntvoice/In-Line' && github.ref == 'refs/heads/codex/v050-f1-f2-f3'))
     runs-on: windows-2025
