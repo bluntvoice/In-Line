@@ -49,6 +49,8 @@ public static class AboutNative {
   public static extern int DwmGetWindowAttribute(IntPtr window, uint attr, out Rect rect, uint size);
   [DllImport("user32.dll", SetLastError = true)]
   public static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
+  [DllImport("user32.dll")]
+  public static extern bool ShowWindowAsync(IntPtr window, int command);
 }
 '@
 
@@ -251,20 +253,30 @@ function Set-HostedScale([int]$percent){
 }
 function Test-RealDpi([int]$currentDpi){
     Assert-Lab ($currentDpi -eq 96) 'The baseline native HWND reports 96 DPI.'
+    $handle=[IntPtr](Get-ProductWindow $gui.Id).Current.NativeWindowHandle
     try{
         Set-HostedScale 125
-        $window=Get-ProductWindow $gui.Id
-        $window.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern).SetWindowVisualState([Windows.Automation.WindowVisualState]::Maximized)
-        Start-Sleep -Milliseconds 650
+        [uint32]$owner=0
+        [void][F5WizardNative]::GetWindowThreadProcessId($handle,[ref]$owner)
+        Assert-Lab ($owner -eq $gui.Id) 'The same installed GUI owns the native window after the DPI switch.'
+        Assert-Lab ([AboutNative]::ShowWindowAsync($handle,3)) 'Activated the verified GUI window while Windows Settings was closing.'
+        Wait-Lab {
+            $window=Get-ProductWindow $gui.Id
+            $pattern=$null
+            $window -and $window.TryGetCurrentPattern([Windows.Automation.WindowPattern]::Pattern,[ref]$pattern) -and
+                $pattern.Current.WindowVisualState -eq [Windows.Automation.WindowVisualState]::Maximized
+        } 12 'The original About window did not return to the foreground at high DPI.'
         $second=Test-AboutScroll 'second-native-dpi'
         $logicalWidth=[int]($second.width*96/$second.dpi)
         Assert-Lab ($second.dpi -eq 120 -and $logicalWidth -le 980) 'The native 120 DPI window fit the small hosted display at its effective narrow width.'
         $second.effectiveWidthAt96Dpi=$logicalWidth
         $result.dpi+=$second
     }finally{
-        $window=Get-ProductWindow $gui.Id
-        if($window -and [F5WizardNative]::GetDpiForWindow([IntPtr]$window.Current.NativeWindowHandle) -ne $currentDpi){
+        $measured=[F5WizardNative]::GetDpiForWindow($handle)
+        if($measured -gt 0 -and $measured -ne $currentDpi){
             Set-HostedScale 100
+            [void][AboutNative]::ShowWindowAsync($handle,3)
+            Wait-Lab {Get-ProductWindow $gui.Id} 12 'The original About window did not return after resetting DPI.'
         }
     }
 }
