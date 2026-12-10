@@ -30,6 +30,38 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  phase4-about:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'bluntvoice/In-Line' && github.ref == 'refs/heads/diagnostics/v050-f5-r1-phase4-20261207-r2' && inputs.f5_package_run == '47766506390' && inputs.product_ref == 'a9d477ca8996c7c5dab9e16f2104b9822fe5d871'
+    runs-on: windows-2025
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+      - name: Verify exact Stage 4 installation artifact
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCT_REF: ${{ inputs.product_ref }}
+          BUILD_RUN: ${{ inputs.f5_package_run }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: ./scripts/phase4-verify-input.ps1
+      - name: Inspect the actual installed About page
+        shell: pwsh
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: ./scripts/phase4-native-about.ps1
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: phase4-about-acceptance-${{ github.run_attempt }}
+          path: phase4-evidence/**
+          if-no-files-found: error
+          retention-days: 14
+
   metadata-components:
     if: github.event_name == 'workflow_dispatch' && (inputs.f5_package_run == '' || (github.repository == 'bluntvoice/In-Line' && github.ref == 'refs/heads/codex/v050-f1-f2-f3'))
     runs-on: windows-2025
