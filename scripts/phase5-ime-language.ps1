@@ -49,6 +49,8 @@ if(!$chinese){
     $list.Add($chinese)
 }
 if($chinese.InputMethodTips -notcontains $tip){$chinese.InputMethodTips.Add($tip)}
+$list.Clear()
+$list.Add($chinese)
 Set-WinUserLanguageList -LanguageList $list -Force
 Set-WinDefaultInputMethodOverride -InputTip $tip
 $active=@(foreach($item in (Get-WinUserLanguageList)){@{tag=$item.LanguageTag;tips=@($item.InputMethodTips)}})

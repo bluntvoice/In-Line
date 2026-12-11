@@ -541,13 +541,25 @@ function Test-Composition($control,[string]$label){
     Focus-VerifiedProduct $gui.Id
     Wait-Lab {$control.Current.HasKeyboardFocus} 6 'The native input target lost focus before composition.'
     $layoutBefore=Get-LabKeyboardLanguage
+    $processWindow=[IntPtr](Get-ProductWindow $gui.Id).Current.NativeWindowHandle
+    $activation=[NativeTextInput]::ActivatePinyin()
+    if((Get-LabKeyboardLanguage) -ne 0x0804){
+        $layout=[NativeTextInput]::LoadKeyboardLayout('00000804',0)
+        if($layout -ne [IntPtr]::Zero){
+            [void][F5WizardNative]::PostMessage($processWindow,0x0050,[IntPtr]::Zero,$layout)
+            Start-Sleep -Milliseconds 600
+            $activation=[NativeTextInput]::ActivatePinyin()
+        }
+    }
+    $layoutAfter=Get-LabKeyboardLanguage
     [Windows.Forms.SendKeys]::SendWait('nihao')
     Start-Sleep -Milliseconds 600
     $candidate=Save-WizardSnapshot (Get-ProductWindow $gui.Id) "$label-ime-candidate"
     [Windows.Forms.SendKeys]::SendWait('{ENTER}')
     Start-Sleep -Milliseconds 330
     $committed=Field-Text $control
-    $result[$label]=@{candidate=$candidate;layoutBefore=$layoutBefore;afterFirstEnter=$committed}
+    $result[$label]=@{candidate=$candidate;layoutBefore=$layoutBefore;layoutAfter=$layoutAfter;
+        activation=$activation;afterFirstEnter=$committed}
     Assert-Lab ($committed -and !$committed.Contains("`n")) 'The first Enter while using genuine Chinese IME did not insert a newline or submit.'
     [Windows.Forms.SendKeys]::SendWait('{ENTER}')
     Start-Sleep -Milliseconds 300
@@ -570,6 +582,23 @@ using System;
 using System.Runtime.InteropServices;
 public static class NativeTextInput {
     [DllImport("user32.dll")] public static extern IntPtr GetKeyboardLayout(uint thread);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    public static extern IntPtr LoadKeyboardLayout(string id, uint flags);
+
+    [ComImport, Guid("71c6e74c-0f28-11d8-a82a-00065b84435c"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface InputProfileManager {
+        [PreserveSig] int ActivateProfile(uint type, ushort language, ref Guid service, ref Guid profile, IntPtr layout, uint flags);
+    }
+    public static int ActivatePinyin() {
+        object manager = Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("33c53a50-f456-4884-b049-85fd643ecfed")));
+        try {
+            Guid service = new Guid("81d4e9c9-1d3b-41bc-9e6c-4b40bf79e35e");
+            Guid profile = new Guid("fa550b04-5ad7-411f-a5ac-ca038ec515d7");
+            return ((InputProfileManager)manager).ActivateProfile(1, 0x0804, ref service, ref profile, IntPtr.Zero, 0x20000004);
+        } finally {
+            Marshal.FinalReleaseComObject(manager);
+        }
+    }
 }
 '@
     Add-GuiMatter $primary
@@ -604,6 +633,9 @@ try{
     }
     if($mode -ceq 'ime'){
         Invoke-LabLanguageFixture 'Enable'
+        if(!(Get-Process -Name ctfmon -ErrorAction SilentlyContinue|Where-Object SessionId -eq (Get-Process -Id $PID).SessionId)){
+            Start-Process (Join-Path $env:WINDIR 'System32/ctfmon.exe') -WindowStyle Hidden
+        }
         $result.inputLanguages=Get-Content -LiteralPath "$OutputDirectory/ime-active-languages.json" -Raw|ConvertFrom-Json
         Assert-Lab (@($result.inputLanguages.tips|Where-Object {$_ -match '^0804:\{81D4E9C9-'}).Count -gt 0) 'The runner default was set to real Microsoft Pinyin before first launch of the actual installed app.'
     }
