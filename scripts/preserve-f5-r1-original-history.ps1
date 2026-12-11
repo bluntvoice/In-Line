@@ -21,7 +21,9 @@ $output=Join-Path $env:GITHUB_WORKSPACE 'historical-source-retention'
 $records=foreach($item in $sources){
     $run=gh api "repos/$repo/actions/runs/$($item.run)"|ConvertFrom-Json
     $artifact=gh api "repos/$repo/actions/artifacts/$($item.artifactId)"|ConvertFrom-Json
-    if($run.head_sha -cne $item.workflowHead -or $run.conclusion -cne 'success' -or
+    $jobs=gh api "repos/$repo/actions/runs/$($item.run)/jobs"|ConvertFrom-Json
+    $producer=@($jobs.jobs|Where-Object {$_.id -eq $item.producerJob -and $_.conclusion -ceq 'success'})
+    if($run.head_sha -cne $item.workflowHead -or $run.conclusion -cne $item.workflowConclusion -or $producer.Count -ne 1 -or
         $run.head_repository.full_name -cne $repo -or $artifact.expired -or $artifact.workflow_run.id -ne $item.run -or
         $artifact.digest -ine "sha256:$($item.artifactSha256)"){
         throw "Original GitHub source proof differs for $($item.version)."
@@ -36,7 +38,8 @@ $records=foreach($item in $sources){
     if($setupMatches.Count -ne 1){throw "Original installer identity differs for $($item.version)."}
     @{
         version=$item.version;original=$item.source;originalRun=$item.run;originalArtifact=$item.artifactId;
-        workflowPath=$run.path;workflowHead=$run.head_sha;productCommit=$item.productCommit;
+        workflowPath=$run.path;workflowHead=$run.head_sha;workflowConclusion=$run.conclusion;
+        producerJob=$producer[0].id;productCommit=$item.productCommit;
         originalExpires=$item.expires;archive=[IO.Path]::GetFileName($archive);archiveSha256=$item.artifactSha256;
         installer=$setupMatches[0].Name;installerSha256=$item.installerSha256;preservationDriver=$env:GITHUB_SHA
     }
