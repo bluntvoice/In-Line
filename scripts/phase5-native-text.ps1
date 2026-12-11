@@ -323,6 +323,35 @@ function Test-NativeRestore {
     Take-GuiEvidence 'native-notes-after-cross-database-restore'
 }
 
+function Test-ExistingKeyboard {
+    Focus-VerifiedProduct $gui.Id
+    [Windows.Forms.SendKeys]::SendWait('%i')
+    Wait-Lab {
+        $script:quickAddWindow=Window-List|Where-Object {$_.Current.ProcessId -eq $gui.Id -and
+            $_.Current.Name -ceq '新增取号｜In Line' -and !$_.Current.IsOffscreen}|Select-Object -First 1
+        $null -ne $quickAddWindow
+    } 12 'The original Alt+I shortcut did not open the installed GUI quick-add window.'
+    [void](Save-WizardSnapshot $quickAddWindow 'existing-alt-i-shortcut')
+    $quickAddWindow.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern).Close()
+    Wait-Lab {
+        @(Window-List|Where-Object {$_.Current.ProcessId -eq $gui.Id -and $_.Current.Name -ceq '新增取号｜In Line' -and !$_.Current.IsOffscreen}).Count -eq 0
+    } 10 'The original quick-add window did not close.'
+    Click-InstalledGui $gui.Id '^新增取号'
+    Set-GuiText '部门 / 团队' '海运业务部' -Choose
+    Set-GuiText '输入或选择对接人|对接人' '陈同事' -Choose
+    Set-GuiText '输入或选择事项类型|事项类型' '合同审查'
+    $title='回归单行回车保存'
+    Set-GuiText '一句话说明|事项标题' $title
+    $deadline=Edit-Field '^要求完成时间'
+    [Windows.Forms.SendKeys]::SendWait('{ENTER}')
+    Start-Sleep -Milliseconds 500
+    Assert-Lab ($null -eq (Read-Activity $title).task -and (Get-Texts) -contains '事件详情') 'Enter in the existing deadline control did not submit the task form.'
+    [void](Edit-Field '^事项标题')
+    [Windows.Forms.SendKeys]::SendWait('{ENTER}')
+    Wait-Lab {$null -ne (Read-Activity $title).task} 15 'The existing single-line Enter-to-save behavior was lost.'
+    $result.existingKeyboard=@{shortcut=$true;deadlineStayed=$true;titleSaved=$true}
+}
+
 function New-LabAuth($state,[string]$profileLabel,[string]$kind,[bool]$full,[bool]$write) {
     $token=[Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).ToLowerInvariant()
     $id=[Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).ToLowerInvariant()
@@ -330,12 +359,6 @@ function New-LabAuth($state,[string]$profileLabel,[string]$kind,[bool]$full,[boo
     $state.clients+=@(@{id=$id;name=$profileLabel;kind=$kind;tokenHash=$digest;revoked=$false;
         permissions=@{regularRead=$true;fullRead=$full;write=$write};scope=@{departments=@('海运业务部');taskTypes=$null}})
     @{clientId=$id;token=$token}
-}
-function Set-LabSecurityFolder($file,[string]$sid,[switch]$Directory){
-    $acl=Get-Acl -LiteralPath $file
-    $inherit=if($Directory){'OICI'}else{''}
-    $acl.SetSecurityDescriptorSddlForm("D:P(A;$inherit;FA;;;$sid)",[Security.AccessControl.AccessControlSections]::Access)
-    Set-Acl -LiteralPath $file -AclObject $acl
 }
 function Seal-LabJson($item,[string]$path){
     $bytes=[Text.Encoding]::UTF8.GetBytes(($item|ConvertTo-Json -Depth 28 -Compress))
@@ -357,22 +380,9 @@ function Seed-ProtocolFixtures {
         $state.groups=@{regularRead=$true;fullRead=$true;write=$true}
         $full=New-LabAuth $state '合成 MCP 完整读取' 'codex' $true $true
         $basic=New-LabAuth $state '合成 MCP 常规读取' 'codex' $false $false
-        $cli=New-LabAuth $state '合成 CLI' 'cli' $true $true
         $state.revision++
         Seal-LabJson $state $auth
     }finally{[Array]::Clear($bytes)}
-    $cliDir=[IO.Path]::Combine($root,'cli-profiles')
-    Assert-Lab (!(Test-Path -LiteralPath $cliDir)) 'No previous CLI profile exists in the isolated environment.'
-    [void][IO.Directory]::CreateDirectory($cliDir)
-    Set-LabSecurityFolder $cliDir $id -Directory
-    $profilePath=Join-Path $cliDir 'phasefive.dpapi'
-    $cliExe=Join-Path $install 'in-line-cli.exe'
-    $identity=@{version=1;purpose='cli';name='phasefive';sid=$id;
-        machine=(Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Cryptography' -Name MachineGuid);
-        executable=('\\?\'+[IO.Path]::GetFullPath($cliExe));binaryHash=(Get-FileHash -LiteralPath $cliExe).Hash.ToLowerInvariant();
-        softwareVersion='0.5.0';credentials=$cli}
-    Seal-LabJson $identity $profilePath
-    Set-LabSecurityFolder $profilePath $id
     @{full=$full;basic=$basic}
 }
 function Open-Mcp($grant,[int]$rpc) {
@@ -383,7 +393,7 @@ function Open-Mcp($grant,[int]$rpc) {
 }
 function Run-LabCli([string[]]$arguments,[hashtable]$body=$null){
     $path=Join-Path $install 'in-line-cli.exe'
-    $cliArguments=@($arguments)+@('--profile','phasefive','--format','json')
+    $cliArguments=@($arguments)+@('--profile',$cliProfile,'--format','json')
     if($body){
         $jsonPath=Join-Path $lab ("cli-input-"+[guid]::NewGuid().ToString('N')+".json")
         $body|ConvertTo-Json -Depth 16 -Compress|Set-Content -LiteralPath $jsonPath -Encoding UTF8
@@ -396,6 +406,58 @@ function Run-LabCli([string[]]$arguments,[hashtable]$body=$null){
     $result.cliCalls+=@(@{command=$arguments;exitCode=$code;status=$receipt.status;errorCode=$receipt.error.code;message=$receipt.error.message})
     Assert-Lab ($code -eq 0 -and $raw.Count -eq 1 -and $receipt.apiVersion -eq 1 -and $receipt.status -eq 'ok') 'Actual isolated CLI returned its successful versioned JSON envelope.'
     $receipt.data
+}
+function Select-NativeCheckbox([string]$name){
+    $checkbox=Get-WebControl $gui.Id $name 'CheckBox'
+    $toggle=$checkbox.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern)
+    if($toggle.Current.ToggleState -ne [Windows.Automation.ToggleState]::On){$toggle.Toggle()}
+    Wait-Lab {$toggle.Current.ToggleState -eq [Windows.Automation.ToggleState]::On} 8 'A required synthetic CLI scope control did not settle.'
+}
+function Import-ActualCli {
+    Click-InstalledGui $gui.Id '^软件设置$'
+    Click-InstalledGui $gui.Id '^连接 AI$'
+    $chooser=Get-WebControl $gui.Id '^客户端$' 'ComboBox'
+    Focus-VerifiedProduct $gui.Id
+    $chooser.SetFocus()
+    [Windows.Forms.SendKeys]::SendWait('{END}')
+    Wait-Lab {
+        $active=Get-WebControl $gui.Id '^客户端$' 'ComboBox'
+        $value=$null
+        if($active.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern,[ref]$value) -and
+            $value.Current.Value -match '^PowerShell（CLI'){return $true}
+        $selection=$null
+        if(!$active.TryGetCurrentPattern([Windows.Automation.SelectionPattern]::Pattern,[ref]$selection)){return $false}
+        @($selection.GetCurrentSelection()|Where-Object {$_.Current.Name -match '^PowerShell（CLI'}).Count -eq 1
+    } 10 'PowerShell CLI was not selected in the actual native authorization control.'
+    Select-NativeCheckbox '^完整读取$'
+    Select-NativeCheckbox '^日常写入$'
+    Select-NativeCheckbox '^我了解完整读取'
+    Click-InstalledGui $gui.Id '^限制部门或事项类型（可选）$'
+    Set-GuiText '^部门范围' '海运业务部'
+    $result.sensitiveCliDialog=$true
+    try{
+        Click-InstalledGui $gui.Id '^授权并复制接入提示词$'
+        $prompt=Get-WebControl $gui.Id '^接入提示词$' 'Edit'
+        $text=Field-Text $prompt
+        $cliPath=Join-Path $install 'in-line-cli.exe'
+        $command=[regex]::Match($text,"(?m)^& '([^']+)' client import --package ([a-zA-Z0-9_-]+) --format json$")
+        $issuedPath=$command.Groups[1].Value
+        if($issuedPath.StartsWith('\\?\')){$issuedPath=$issuedPath.Substring(4)}
+        Assert-Lab ($command.Success -and [IO.Path]::GetFullPath($issuedPath) -ieq $cliPath) 'The native GUI offered a single-use import using the verified installed CLI.'
+        $package=$command.Groups[2].Value
+    }finally{
+        [Windows.Forms.Clipboard]::Clear()
+        Click-InstalledGui $gui.Id '^关闭接入窗口$'
+        $result.sensitiveCliDialog=$false
+    }
+    $PSNativeCommandUseErrorActionPreference=$false
+    $raw=@(& $cliPath client import --package $package --format json)
+    $exitCode=$LASTEXITCODE
+    $import=$raw|ConvertFrom-Json -AsHashtable
+    $result.cliImport=@{exit=$exitCode;verified=$import.data.cliConnectionVerified;client=$import.data.selectedClient;error=$import.error.code}
+    Assert-Lab ($exitCode -eq 0 -and $raw.Count -eq 1 -and $import.data.cliConnectionVerified -eq $true -and
+        $import.data.currentMcpSessionVerified -eq $false -and $import.data.profileName -cmatch '^[a-z][a-z0-9_-]{0,47}$') 'Actual installed CLI imported its explicitly scoped GUI-issued synthetic identity.'
+    $script:cliProfile=$import.data.profileName
 }
 function Test-NativeProtocols {
     Exit-FromTray $gui
@@ -436,6 +498,7 @@ function Test-NativeProtocols {
         @($redacted.items|Where-Object {$null -ne $_.text -or $_.kind -ceq 'log'}).Count -eq 0) 'Actual MCP history kept authorized multiline text and preserved regular-read redaction.'
     $result.mcp=@{detail=$recorded.details;fullHistory=$rich.items;regularHistory=$redacted.items}
     foreach($process in @($full,$basic)){Close-Mcp $process}
+    Import-ActualCli
     $current=(Run-LabCli @('task','get',"$id",'--projection','id,details,fieldVersions,taskVersion')).items[0]
     $cliDetail="`nCLI 已审阅 B-02。`n`n待发送确认。`n"
     [void](Run-LabCli @('task','update',"$id") @{
@@ -542,7 +605,7 @@ try{
     }
     $gui=Start-Gui 'initial'
     switch($mode){
-        'text' {Test-NativeText;Test-NativeRestore}
+        'text' {Test-NativeText;Test-NativeRestore;Test-ExistingKeyboard}
         'ime' {Test-NativeIME}
         'protocol' {Test-NativeProtocols}
     }
@@ -550,7 +613,7 @@ try{
     $gui=$null
 }catch{
     $result.failure=@{message=$_.Exception.Message;stack=$_.ScriptStackTrace}
-    if($gui -and !$gui.HasExited){
+    if($gui -and !$gui.HasExited -and !$result.sensitiveCliDialog){
         try{Describe-ProductControls (Get-ProductWindow $gui.Id) 'failure';$result.failureScreen=Save-WizardSnapshot (Get-ProductWindow $gui.Id) 'failure'}catch{}
     }
     throw
