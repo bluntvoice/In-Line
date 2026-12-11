@@ -32,8 +32,8 @@ concurrency:
 jobs:
   phase5-text:
     if: github.event_name == 'workflow_dispatch' && github.repository == 'bluntvoice/In-Line' && github.ref == 'refs/heads/diagnostics/v050-f5-r1-phase5-ime-20261211' && inputs.f5_package_run == '48687846588' && inputs.product_ref == 'c88aeecd9d198f409de7a8ca4f77568e847aab62'
-    runs-on: windows-2022
-    timeout-minutes: 22
+    runs-on: windows-2025
+    timeout-minutes: 27
     strategy:
       fail-fast: false
       matrix:

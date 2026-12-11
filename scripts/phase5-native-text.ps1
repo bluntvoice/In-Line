@@ -536,24 +536,18 @@ function Get-LabKeyboardLanguage{
     if($owner -ne $gui.Id){throw 'The keyboard layout probe lost the original app owner.'}
     ([NativeTextInput]::GetKeyboardLayout($thread).ToInt64() -band 0xffff)
 }
-function Select-LabIme{
-    Focus-VerifiedProduct $gui.Id
-    for($attempt=0;$attempt -lt 5;$attempt++){
-        if((Get-LabKeyboardLanguage) -eq 0x0804){return}
-        [NativeTextInput]::Chord(0x5b,0x20)
-        Start-Sleep -Milliseconds 600
-    }
-    throw 'The native installed app did not receive the actual Chinese keyboard layout.'
-}
 function Test-Composition($control,[string]$label){
     $control.SetFocus()
-    Select-LabIme
+    Focus-VerifiedProduct $gui.Id
+    Wait-Lab {$control.Current.HasKeyboardFocus} 6 'The native input target lost focus before composition.'
+    $layoutBefore=Get-LabKeyboardLanguage
     [Windows.Forms.SendKeys]::SendWait('nihao')
     Start-Sleep -Milliseconds 600
     $candidate=Save-WizardSnapshot (Get-ProductWindow $gui.Id) "$label-ime-candidate"
     [Windows.Forms.SendKeys]::SendWait('{ENTER}')
     Start-Sleep -Milliseconds 330
     $committed=Field-Text $control
+    $result[$label]=@{candidate=$candidate;layoutBefore=$layoutBefore;afterFirstEnter=$committed}
     Assert-Lab ($committed -and !$committed.Contains("`n")) 'The first Enter while using genuine Chinese IME did not insert a newline or submit.'
     [Windows.Forms.SendKeys]::SendWait('{ENTER}')
     Start-Sleep -Milliseconds 300
@@ -564,8 +558,10 @@ function Test-Composition($control,[string]$label){
     [Windows.Forms.SendKeys]::SendWait(' ')
     Start-Sleep -Milliseconds 360
     $chosen=Field-Text $control
-    Assert-Lab ($chosen.StartsWith($second) -and $chosen -match '[\p{IsCJKUnifiedIdeographs}]') 'The actual Microsoft Pinyin candidate selection entered Chinese text.'
-    $result[$label]=@{candidate=$candidate;afterFirstEnter=$committed;afterSecondEnter=$second;afterCandidateSelection=$chosen;language=(Get-LabKeyboardLanguage)}
+    Assert-Lab ($chosen.StartsWith($second) -and $chosen.Substring($second.Length) -match '[\p{IsCJKUnifiedIdeographs}]') 'The actual Microsoft Pinyin candidate selection entered new Chinese text.'
+    $result[$label].afterSecondEnter=$second
+    $result[$label].afterCandidateSelection=$chosen
+    $result[$label].language=Get-LabKeyboardLanguage
     [void](Save-WizardSnapshot (Get-ProductWindow $gui.Id) "$label-ime-committed")
 }
 function Test-NativeIME {
@@ -574,36 +570,27 @@ using System;
 using System.Runtime.InteropServices;
 public static class NativeTextInput {
     [DllImport("user32.dll")] public static extern IntPtr GetKeyboardLayout(uint thread);
-    [DllImport("user32.dll")] private static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
-    public static void Chord(byte first, byte second) {
-        keybd_event(first,0,0,UIntPtr.Zero);keybd_event(second,0,0,UIntPtr.Zero);
-        keybd_event(second,0,2,UIntPtr.Zero);keybd_event(first,0,2,UIntPtr.Zero);
-    }
 }
 '@
     Add-GuiMatter $primary
     Open-Matter $primary
+    Click-InstalledGui $gui.Id '^编辑$'
+    $detail=Edit-Field '事件详情|事项详情|选填：补充背景'
+    Test-Composition $detail 'details'
+    Assert-Lab ((Read-Activity $primary).task.details -ceq '') 'Native console and database still show no automatic details save after composition.'
+    Click-InstalledGui $gui.Id '^保存修改$'
+    Wait-Lab {(Read-Activity $primary).task.details -ceq $result.details.afterCandidateSelection} 15 'The existing save action did not persist the actually composed details.'
+    Open-QueueMatter $primary
+    $note=Edit-Field '^补充一条普通处理备注$'
+    Test-Composition $note 'note'
+    Assert-Lab ((Read-Activity $primary).notes.Count -eq 0) 'Native composition and newline did not add a note before its button.'
+    Click-InstalledGui $gui.Id '^添加$'
+    Wait-Lab {(Read-Activity $primary).notes.Count -eq 1 -and (Read-Activity $primary).notes[0].content -ceq $result.note.afterCandidateSelection} 15 'The actual Add action did not preserve the composed note.'
+}
+
+function Invoke-LabLanguageFixture([string]$operation){
     $winPs=Join-Path $env:WINDIR 'System32/WindowsPowerShell/v1.0/powershell.exe'
-    $languageFixture=Join-Path $PSScriptRoot 'phase5-ime-language.ps1'
-    try{
-        & $winPs -NoProfile -NonInteractive -File $languageFixture -Operation Enable
-        $result.inputLanguages=Get-Content -LiteralPath "$OutputDirectory/ime-active-languages.json" -Raw|ConvertFrom-Json
-        Assert-Lab (@($result.inputLanguages.tips|Where-Object {$_ -match '^0804:\{81D4E9C9-'}).Count -gt 0) 'The isolated native Windows language list contains actual Microsoft Pinyin.'
-        Click-InstalledGui $gui.Id '^编辑$'
-        $detail=Edit-Field '事件详情|事项详情|选填：补充背景'
-        Test-Composition $detail 'details'
-        Assert-Lab ((Read-Activity $primary).task.details -ceq '') 'Native console and database still show no automatic details save after composition.'
-        Click-InstalledGui $gui.Id '^保存修改$'
-        Wait-Lab {(Read-Activity $primary).task.details -ceq $result.details.afterCandidateSelection} 15 'The existing save action did not persist the actually composed details.'
-        Open-QueueMatter $primary
-        $note=Edit-Field '^补充一条普通处理备注$'
-        Test-Composition $note 'note'
-        Assert-Lab ((Read-Activity $primary).notes.Count -eq 0) 'Native composition and newline did not add a note before its button.'
-        Click-InstalledGui $gui.Id '^添加$'
-        Wait-Lab {(Read-Activity $primary).notes.Count -eq 1 -and (Read-Activity $primary).notes[0].content -ceq $result.note.afterCandidateSelection} 15 'The actual Add action did not preserve the composed note.'
-    }finally{
-        & $winPs -NoProfile -NonInteractive -File $languageFixture -Operation Restore
-    }
+    & $winPs -NoProfile -NonInteractive -File (Join-Path $PSScriptRoot 'phase5-ime-language.ps1') -Operation $operation
 }
 
 try{
@@ -614,6 +601,11 @@ try{
     Assert-Lab ($wizard.WaitForExit(120000) -and $wizard.ExitCode -eq 0) 'Verified native candidate installer completed.'
     foreach($record in $proof.payload.records){
         Assert-Lab ((Get-FileHash -LiteralPath (Join-Path $install ($record.name+'.exe'))).Hash -eq $record.sha256) "Actual installed identity for $($record.name)."
+    }
+    if($mode -ceq 'ime'){
+        Invoke-LabLanguageFixture 'Enable'
+        $result.inputLanguages=Get-Content -LiteralPath "$OutputDirectory/ime-active-languages.json" -Raw|ConvertFrom-Json
+        Assert-Lab (@($result.inputLanguages.tips|Where-Object {$_ -match '^0804:\{81D4E9C9-'}).Count -gt 0) 'The runner default was set to real Microsoft Pinyin before first launch of the actual installed app.'
     }
     $gui=Start-Gui 'initial'
     switch($mode){
@@ -633,4 +625,5 @@ try{
     $result|ConvertTo-Json -Depth 32|Set-Content -LiteralPath "$OutputDirectory/results.json" -Encoding UTF8
     foreach($client in $clients){Close-Mcp $client}
     if($gui -and !$gui.HasExited -and $gui.Path -ceq $app){$gui.Kill();[void]$gui.WaitForExit(10000)}
+    if($mode -ceq 'ime'){Invoke-LabLanguageFixture 'Restore'}
 }
