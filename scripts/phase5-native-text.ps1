@@ -141,8 +141,8 @@ function Restore-GuiBackup([string]$filename){
     } 25 'actual database restore did not complete'
 }
 
-function Edit-Field([string]$pattern){
-    $control=Get-WebControl $gui.Id $pattern 'Edit'
+function Edit-Field([string]$pattern,[string]$kind='Edit'){
+    $control=Get-WebControl $gui.Id $pattern $kind
     Focus-VerifiedProduct $gui.Id
     $control.SetFocus()
     Start-Sleep -Milliseconds 200
@@ -354,7 +354,7 @@ function Test-ExistingKeyboard {
     Set-GuiText '输入或选择事项类型|事项类型' '合同审查'
     $title='回归单行回车保存'
     Set-GuiText '一句话说明|事项标题' $title
-    $deadline=Edit-Field '^要求完成时间'
+    [void](Edit-Field '^(Minutes|分钟) 要求完成时间' 'Spinner')
     [Windows.Forms.SendKeys]::SendWait('{ENTER}')
     Start-Sleep -Milliseconds 500
     Assert-Lab ($null -eq (Read-Activity $title).task -and (Get-Texts) -contains '事件详情') 'Enter in the existing deadline control did not submit the task form.'
