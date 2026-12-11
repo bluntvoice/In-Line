@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
-$branch = 'diagnostics/v050-f5-r1-phase5-20261210'
+$branch = 'diagnostics/v050-f5-r1-phase5-protocol-20261211'
 $candidate = 'c88aeecd9d198f409de7a8ca4f77568e847aab62'
 $tree = 'b5f1205d2bf053ee6b095143839493702f82d19b'
 $base = 'a9d477ca8996c7c5dab9e16f2104b9822fe5d871'
@@ -28,7 +28,7 @@ $package = Join-Path $env:RUNNER_TEMP 'phase5-verified'
 [void][IO.Directory]::CreateDirectory($output)
 $run = gh api "repos/$repo/actions/runs/$env:BUILD_RUN" | ConvertFrom-Json
 if ($run.path -ne '.github/workflows/dev-build.yml' -or $run.event -ne 'workflow_dispatch' -or
-    $run.status -cne 'completed' -or $run.head_repository.full_name -cne $repo -or $run.conclusion -cne 'success' -or $run.head_sha -cne $candidate -or $run.head_branch -cne $branch) {
+    $run.status -cne 'completed' -or $run.head_repository.full_name -cne $repo -or $run.conclusion -cne 'success' -or $run.head_sha -cne $candidate -or $run.head_branch -cne 'diagnostics/v050-f5-r1-phase5-20261210') {
     throw 'Stage 5 development workflow provenance mismatch.'
 }
 $artifact = @((gh api "repos/$repo/actions/runs/$env:BUILD_RUN/artifacts" | ConvertFrom-Json).artifacts |

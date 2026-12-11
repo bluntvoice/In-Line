@@ -1,7 +1,7 @@
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
 $OutputEncoding=[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
-$branch='diagnostics/v050-f5-r1-phase5-20261210'
+$branch='diagnostics/v050-f5-r1-phase5-protocol-20261211'
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
     $env:RUNNER_OS -ne 'Windows' -or $env:GITHUB_REPOSITORY -ne 'bluntvoice/In-Line' -or
     $env:GITHUB_REF -cne "refs/heads/$branch" -or (git rev-parse HEAD) -cne $env:GITHUB_SHA) {
@@ -42,7 +42,7 @@ $processes=[Collections.Generic.List[object]]::new()
 $clients=[Collections.Generic.List[object]]::new()
 $result=@{candidate=$proof.candidate;driver=$env:GITHUB_SHA;checks=$checks;processes=$processes;failure=$null;image=$env:ImageVersion}
 $mode=$env:PHASE5_NATIVE_CASE
-if($mode -cnotin @('text','ime','protocol')){throw 'Unknown Stage 5 native case.'}
+if($mode -cnotin @('text','protocol')){throw 'Unknown Stage 5 native case.'}
 $result.mode=$mode
 $result.cliCalls=@()
 $gui=$null

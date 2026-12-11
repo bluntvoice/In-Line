@@ -7,7 +7,7 @@ assert.equal(process.platform, "win32");
 assert.equal(process.env.GITHUB_ACTIONS, "true");
 assert.equal(process.env.RUNNER_ENVIRONMENT, "github-hosted");
 assert.equal(process.env.GITHUB_REPOSITORY, "bluntvoice/In-Line");
-assert.equal(process.env.GITHUB_REF, "refs/heads/diagnostics/v050-f5-r1-phase5-20261210");
+assert.equal(process.env.GITHUB_REF, "refs/heads/diagnostics/v050-f5-r1-phase5-protocol-20261211");
 const proof = JSON.parse(readFileSync(join(process.env.GITHUB_WORKSPACE, "phase5-evidence", "provenance.json"), "utf8"));
 assert.equal(proof.candidate, "c88aeecd9d198f409de7a8ca4f77568e847aab62");
 assert.equal(proof.driver, process.env.GITHUB_SHA);
