@@ -182,7 +182,7 @@ function Test-NativeText {
     Open-Matter $primary
     $before=Read-Activity $primary
     Click-InstalledGui $gui.Id '^编辑$'
-    $detailPattern='事项详情|选填：补充背景'
+    $detailPattern='事件详情|事项详情|选填：补充背景'
     $editor=Edit-Field $detailPattern
     Paste-Text '已完成初审 A-02。' -Replace
     [Windows.Forms.SendKeys]::SendWait('{ENTER}')
@@ -389,10 +389,11 @@ function Run-LabCli([string[]]$arguments,[hashtable]$body=$null){
         $body|ConvertTo-Json -Depth 16 -Compress|Set-Content -LiteralPath $jsonPath -Encoding UTF8
         $cliArguments+=@('--execute','--input',$jsonPath)
     }
+    $PSNativeCommandUseErrorActionPreference=$false
     $raw=@(& $path @cliArguments)
     $code=$LASTEXITCODE
     $receipt=$raw|ConvertFrom-Json -Depth 25 -AsHashtable
-    $result.cliCalls+=@(@{command=$arguments;exitCode=$code;status=$receipt.status;errorCode=$receipt.error.code})
+    $result.cliCalls+=@(@{command=$arguments;exitCode=$code;status=$receipt.status;errorCode=$receipt.error.code;message=$receipt.error.message})
     Assert-Lab ($code -eq 0 -and $raw.Count -eq 1 -and $receipt.apiVersion -eq 1 -and $receipt.status -eq 'ok') 'Actual isolated CLI returned its successful versioned JSON envelope.'
     $receipt.data
 }
@@ -507,18 +508,14 @@ public static class NativeTextInput {
 '@
     Add-GuiMatter $primary
     Open-Matter $primary
-    $original=Get-WinUserLanguageList
-    $changed=Get-WinUserLanguageList
-    if(@($changed|Where-Object LanguageTag -eq 'zh-Hans-CN').Count -eq 0 -and @($changed|Where-Object LanguageTag -eq 'zh-CN').Count -eq 0){
-        $chinese=New-WinUserLanguageList -Language 'zh-CN'
-        $changed.Add($chinese[0])
-    }
+    $winPs=Join-Path $env:WINDIR 'System32/WindowsPowerShell/v1.0/powershell.exe'
+    $languageFixture=Join-Path $PSScriptRoot 'phase5-ime-language.ps1'
     try{
-        Set-WinUserLanguageList -LanguageList $changed -Force
-        $result.inputLanguages=@(Get-WinUserLanguageList|Select-Object LanguageTag,InputMethodTips)
-        Assert-Lab (@($result.inputLanguages.InputMethodTips|Where-Object {$_ -match '^0804:\{81D4E9C9-' -or $_ -match '^0804:'}).Count -gt 0) 'The isolated native Windows language list contains a Chinese input method.'
+        & $winPs -NoProfile -NonInteractive -File $languageFixture -Operation Enable
+        $result.inputLanguages=Get-Content -LiteralPath "$OutputDirectory/ime-active-languages.json" -Raw|ConvertFrom-Json
+        Assert-Lab (@($result.inputLanguages.tips|Where-Object {$_ -match '^0804:\{81D4E9C9-'}).Count -gt 0) 'The isolated native Windows language list contains actual Microsoft Pinyin.'
         Click-InstalledGui $gui.Id '^编辑$'
-        $detail=Edit-Field '事项详情|选填：补充背景'
+        $detail=Edit-Field '事件详情|事项详情|选填：补充背景'
         Test-Composition $detail 'details'
         Assert-Lab ((Read-Activity $primary).task.details -ceq '') 'Native console and database still show no automatic details save after composition.'
         Click-InstalledGui $gui.Id '^保存修改$'
@@ -530,7 +527,7 @@ public static class NativeTextInput {
         Click-InstalledGui $gui.Id '^添加$'
         Wait-Lab {(Read-Activity $primary).notes.Count -eq 1 -and (Read-Activity $primary).notes[0].content -ceq $result.note.afterCandidateSelection} 15 'The actual Add action did not preserve the composed note.'
     }finally{
-        Set-WinUserLanguageList -LanguageList $original -Force
+        & $winPs -NoProfile -NonInteractive -File $languageFixture -Operation Restore
     }
 }
 

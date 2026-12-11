@@ -18,7 +18,7 @@ if ($driver -cne $env:GITHUB_SHA -or (git rev-parse "origin/$branch") -cne $driv
 git merge-base --is-ancestor $base $candidate
 git merge-base --is-ancestor $candidate $driver
 $allowed = @('.github/workflows/native-nsis-acceptance.yml','scripts/phase5-verify-input.ps1',
-    'scripts/phase5-native-text.ps1','scripts/phase5-text-snapshot.mjs')
+    'scripts/phase5-native-text.ps1','scripts/phase5-text-snapshot.mjs','scripts/phase5-ime-language.ps1')
 $changed = @(git diff --name-only $candidate $driver)
 if ($changed.Count -ne $allowed.Count -or @($changed | Where-Object { $_ -cnotin $allowed }).Count) {
     throw 'Only the isolated Stage 5 driver may differ from the candidate.'
