@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
-$branch = 'diagnostics/v050-f5-r1-phase5-protocol-20261211'
+$branch = 'diagnostics/v050-f5-r1-phase5-ime-20261211'
 $candidate = 'c88aeecd9d198f409de7a8ca4f77568e847aab62'
 $tree = 'b5f1205d2bf053ee6b095143839493702f82d19b'
 $base = 'a9d477ca8996c7c5dab9e16f2104b9822fe5d871'

@@ -3,7 +3,7 @@ $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 if($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
   $env:RUNNER_OS -ne 'Windows' -or $env:GITHUB_REPOSITORY -cne 'bluntvoice/In-Line' -or
-  $env:GITHUB_REF -cne 'refs/heads/diagnostics/v050-f5-r1-phase5-20261210' -or $env:PHASE5_NATIVE_CASE -cne 'ime' -or
+  $env:GITHUB_REF -cne 'refs/heads/diagnostics/v050-f5-r1-phase5-ime-20261211' -or $env:PHASE5_NATIVE_CASE -cne 'ime' -or
   (Get-Process -Id $PID).SessionId -lt 1){
     throw 'Only the approved interactive hosted IME job may change input languages.'
 }
@@ -30,10 +30,6 @@ if($saved.Count -lt 1 -or !$saved[0].tag){throw 'Windows did not return a usable
 ConvertTo-Json -InputObject $saved -Depth 6|Set-Content -LiteralPath $original -Encoding UTF8
 $feature=Get-WindowsCapability -Online -Name 'Language.Basic~~~zh-CN~0.0.1.0'
 @{state=$feature.State.ToString();name=$feature.Name}|ConvertTo-Json|Set-Content -LiteralPath "$evidence/ime-capability-before.json" -Encoding UTF8
-if($feature.State -ne 'Installed'){
-    $add=Add-WindowsCapability -Online -Name $feature.Name
-    @{restartNeeded=$add.RestartNeeded}|ConvertTo-Json|Set-Content -LiteralPath "$evidence/ime-capability-install.json" -Encoding UTF8
-}
 $tip='0804:{81D4E9C9-1D3B-41BC-9E6C-4B40BF79E35E}{FA550B04-5AD7-411F-A5AC-CA038EC515D7}'
 $chinese=$list|Where-Object {$_.LanguageTag -match '^zh-(Hans-CN|CN)$'}|Select-Object -First 1
 if(!$chinese){
