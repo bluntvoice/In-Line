@@ -146,6 +146,15 @@ function Edit-Field([string]$pattern){
     Focus-VerifiedProduct $gui.Id
     $control.SetFocus()
     Start-Sleep -Milliseconds 200
+    if(!$control.Current.HasKeyboardFocus){
+        $point=$control.GetClickablePoint()
+        $frame=(Get-ProductWindow $gui.Id).Current.BoundingRectangle
+        Assert-Lab ($frame.Contains($point)) 'The actual editable control exposes a physical point inside the verified product window.'
+        [void][F5WizardNative]::SetPhysicalCursorPos([int]$point.X,[int]$point.Y)
+        [F5WizardNative]::mouse_event(0x0002,0,0,0,[UIntPtr]::Zero)
+        [F5WizardNative]::mouse_event(0x0004,0,0,0,[UIntPtr]::Zero)
+    }
+    Wait-Lab {$control.Current.HasKeyboardFocus} 6 ("The actual editable control did not acquire native keyboard focus: "+$pattern)
     $control
 }
 function Field-Text($node){
@@ -185,7 +194,9 @@ function Test-NativeText {
     $detailPattern='事件详情|事项详情|选填：补充背景'
     $editor=Edit-Field $detailPattern
     Paste-Text '已完成初审 A-02。' -Replace
+    Wait-Lab {(Field-Text $editor) -ceq '已完成初审 A-02。'} 6 'The first keyboard paste did not reach the focused native details editor.'
     [Windows.Forms.SendKeys]::SendWait('{ENTER}')
+    Wait-Lab {(Field-Text $editor) -ceq "已完成初审 A-02。`n"} 6 'Native Enter did not insert the initial details newline.'
     Paste-Text '待部门确认账期。'
     [Windows.Forms.SendKeys]::SendWait('+{ENTER}{ENTER}')
     Paste-Text '确认后安排签署。'
@@ -212,6 +223,7 @@ function Test-NativeText {
     $composePattern='^补充一条普通处理备注$'
     $noteField=Edit-Field $composePattern
     Paste-Text '已与业务部门沟通。' -Replace
+    Wait-Lab {(Field-Text $noteField) -ceq '已与业务部门沟通。'} 6 'The first keyboard paste did not reach the focused native note editor.'
     [Windows.Forms.SendKeys]::SendWait('{ENTER}{ENTER}')
     Paste-Text '对方预计明日反馈。'
     [Windows.Forms.SendKeys]::SendWait('+{ENTER}')
