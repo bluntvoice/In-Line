@@ -1,0 +1,38 @@
+[
+  {
+    "version": "v15",
+    "source": "https://github.com/bluntvoice/In-Line/actions/runs/46341576057/artifacts/15343275997",
+    "workflow": ".github/workflows/dev-build.yml",
+    "run": 46341576057,
+    "workflowHead": "42271c6f89cb00f6e5d043d2ba7ad5d3105bd2cc",
+    "productCommit": "42271c6f89cb00f6e5d043d2ba7ad5d3105bd2cc",
+    "artifactId": 15343275997,
+    "artifactSha256": "7B5FA98801991B5A6CDD29FF176DDF4820075AEC7D35CA0E001A1DC71912277C",
+    "installerSha256": "A1F2D73E00EA655C5798C22D03D6BFA7DA0143241958EB129BCB82BBA6B7FB01",
+    "expires": "2026-12-14T02:51:04Z"
+  },
+  {
+    "version": "F4-v16",
+    "source": "https://github.com/bluntvoice/In-Line/actions/runs/46592054370/artifacts/15460368440",
+    "workflow": ".github/workflows/v050-contact-association-native.yml",
+    "run": 46592054370,
+    "workflowHead": "25f0d0911172233aff591afb8767238922ebf714",
+    "productCommit": "786395b5352a2f76473198706583887a59bd3d7c",
+    "artifactId": 15460368440,
+    "artifactSha256": "B6BFF9FE44CD92E7BBF35E7BCD3909FA0168E5D6105B042A0CACF77774471A11",
+    "installerSha256": "87EABD74F0FCFA3D8B636F3D0C73D7B240C57927043D35CC299F6F614AC95961",
+    "expires": "2026-12-15T06:50:26Z"
+  },
+  {
+    "version": "F5",
+    "source": "https://github.com/bluntvoice/In-Line/actions/runs/47069647540/artifacts/15702350589",
+    "workflow": ".github/workflows/dev-build.yml",
+    "run": 47069647540,
+    "workflowHead": "1fce0801086753ba01a8c2fed2da79c42a0d9f45",
+    "productCommit": "1fce0801086753ba01a8c2fed2da79c42a0d9f45",
+    "artifactId": 15702350589,
+    "artifactSha256": "51003216AC8ED77BD154846FF477613B63C00C92FBA35CE36E5F817CAA996F66",
+    "installerSha256": "A56152690FB2309A74BCD57580B606041BF296EAB9B90DDFF8EB201E3C44B1E4",
+    "expires": "2026-12-17T08:59:57Z"
+  }
+]

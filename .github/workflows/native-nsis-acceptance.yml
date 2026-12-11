@@ -30,6 +30,30 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  preserve-f5-r1-originals:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'bluntvoice/In-Line' && github.ref == 'refs/heads/diagnostics/v050-f5-r1-history-20261211' && inputs.product_ref == 'a9d477ca8996c7c5dab9e16f2104b9822fe5d871' && inputs.f5_package_run == '46341576057'
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Preserve byte-identical historical source archives
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCT_REF: ${{ inputs.product_ref }}
+          INPUT_SOURCE_RUN: ${{ inputs.f5_package_run }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: ./scripts/preserve-f5-r1-original-history.ps1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: f5-r1-historical-original-archives
+          path: historical-source-retention/**
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+
   metadata-components:
     if: github.event_name == 'workflow_dispatch' && (inputs.f5_package_run == '' || (github.repository == 'bluntvoice/In-Line' && github.ref == 'refs/heads/codex/v050-f1-f2-f3'))
     runs-on: windows-2025
