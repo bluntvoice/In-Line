@@ -39,6 +39,7 @@ use rusqlite::{
 };
 use scheduling::*;
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
@@ -901,6 +902,18 @@ fn validate_handled_at(value: &str) -> Result<(), String> {
         .map_err(|_| "处理时间格式无效".to_string())
 }
 
+fn normalize_editable_text(value: &str) -> Cow<'_, str> {
+    if value.trim().is_empty() {
+        Cow::Borrowed("")
+    } else if value.contains('\r') {
+        Cow::Owned(value.replace("\r\n", "\n").replace('\r', "\n"))
+    } else if value.contains('\n') {
+        Cow::Borrowed(value)
+    } else {
+        Cow::Borrowed(value.trim())
+    }
+}
+
 fn record_work_event_on(
     connection: &Connection,
     task_id: i64,
@@ -917,6 +930,7 @@ fn record_work_event_on(
     if note.chars().count() > 2_000 {
         return Err("处理说明不能超过 2000 个字符".into());
     }
+    let note = normalize_editable_text(note);
     let stamp = now();
     connection
         .execute(
@@ -928,7 +942,7 @@ fn record_work_event_on(
                 handled_at,
                 task_type_snapshot,
                 source,
-                note.trim(),
+                note.as_ref(),
                 stamp,
                 stamp
             ],
@@ -2671,14 +2685,14 @@ impl Database {
         })
     }
     pub fn add_log(&self, task_id: i64, content: String) -> Result<(), String> {
-        let content = content.trim();
+        let content = normalize_editable_text(&content);
         if content.is_empty() || content.chars().count() > 2000 {
             return Err("处理记录应为 1 至 2000 个字符".into());
         }
-        self.with_conn(|connection| add_log(connection, task_id, "note", content))
+        self.with_conn(|connection| add_log(connection, task_id, "note", content.as_ref()))
     }
     pub fn update_log(&self, log_id: i64, content: String) -> Result<(), String> {
-        let content = content.trim();
+        let content = normalize_editable_text(&content);
         if content.is_empty() || content.chars().count() > 2000 {
             return Err("处理记录应为 1 至 2000 个字符".into());
         }
@@ -2686,7 +2700,7 @@ impl Database {
             let changed = connection
                 .execute(
                     "UPDATE task_logs SET content=? WHERE id=? AND log_type='note'",
-                    params![content, log_id],
+                    params![content.as_ref(), log_id],
                 )
                 .map_err(display_error)?;
             if changed == 0 {
@@ -4109,6 +4123,90 @@ fn regular_backup_file(metadata: &fs::Metadata) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editable_multiline_text_survives_reopen_and_backup_restore() {
+        let root = std::env::temp_dir().join(format!(
+            "inline-multiline-{}",
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let path = root.join("source/inline.db");
+        let db = Database::open_at(path.clone()).unwrap();
+        let mut input = sample("复核运输条款");
+        let detail = "\n初审 A-02。\n\n请补充附件。\n";
+        input.details = detail.replace('\n', "\r\n");
+        let task = db.save_task(input.clone()).unwrap();
+        assert_eq!(task.details, detail);
+
+        let mut legacy_input = sample("核查历史记录");
+        let legacy = db.save_task(legacy_input.clone()).unwrap();
+        let existing_detail = "旧记录\r\n原格式";
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE tasks SET details=? WHERE id=?",
+                params![existing_detail, legacy.id],
+            )
+            .map_err(display_error)?;
+            Ok(())
+        })
+        .unwrap();
+        legacy_input.id = Some(legacy.id);
+        legacy_input.title = "核查历史记录（已复核）".into();
+        legacy_input.details = existing_detail.into();
+        assert_eq!(db.save_task(legacy_input).unwrap().details, existing_detail);
+
+        assert!(db.add_log(task.id, "\n \r\n".into()).is_err());
+        assert!(db.add_log(task.id, "备".repeat(2001)).is_err());
+        let near_limit = format!("{}\n\n备", "核".repeat(1997));
+        db.add_log(task.id, near_limit.clone()).unwrap();
+        let notes: Vec<_> = db
+            .get_logs(task.id)
+            .unwrap()
+            .into_iter()
+            .filter(|log| log.log_type == "note")
+            .collect();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].content, near_limit);
+        let note = "\n后续：<script>**复核**</script>\n\n详见 https://example.invalid/a\n";
+        db.update_log(notes[0].id, note.replace('\n', "\r\n"))
+            .unwrap();
+        db.record_work_event(WorkEventInput {
+            task_id: task.id,
+            result_status: "processed".into(),
+            handled_at: now(),
+            note: "\r\n核对 A-02\r\n\r\n记录已发送\r\n".into(),
+            sync_status: false,
+        })
+        .unwrap();
+        let work = "\n核对 A-02\n\n记录已发送\n";
+        drop(db);
+
+        let reopened = Database::open_at(path).unwrap();
+        assert_eq!(reopened.get_task(task.id).unwrap().details, detail);
+        let backup = reopened.create_backup("manual").unwrap();
+        let target = Database::open_at(root.join("target/inline.db")).unwrap();
+        let imported = target.import_backup(backup.path).unwrap();
+        assert_eq!(target.restore_backup(imported.path).unwrap().added_tasks, 2);
+        let restored = target
+            .list_tasks(TaskView::Queue)
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.title == task.title)
+            .unwrap();
+        assert_eq!(restored.details, detail);
+        assert_eq!(target.list_work_events(restored.id).unwrap()[0].note, work);
+        let restored_notes: Vec<_> = target
+            .get_logs(restored.id)
+            .unwrap()
+            .into_iter()
+            .filter(|log| log.log_type == "note")
+            .collect();
+        assert_eq!(restored_notes.len(), 1);
+        assert_eq!(restored_notes[0].content, note);
+        drop(target);
+        drop(reopened);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     fn cleanup_fixture(count: usize) -> (PathBuf, Database) {
         let root = std::env::temp_dir().join(format!(

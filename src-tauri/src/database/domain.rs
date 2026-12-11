@@ -100,12 +100,17 @@ pub(super) fn save_task_on(
         } else {
             previous.completed_at.clone()
         };
+        let details = if input.details == previous.details {
+            Cow::Borrowed(input.details.as_str())
+        } else {
+            normalize_editable_text(&input.details)
+        };
         transaction.execute(
                 "UPDATE tasks SET department=?,contact=?,task_type=?,title=?,details=?,status=?,priority=?,workload=?,
                  is_urgent=?,urgent_requester=?,urgent_reason=?,requested_deadline=?,requested_deadline_label=?,internal_notes=?,updated_at=?,
                  started_at=?,completed_at=? WHERE id=?",
                 params![&stored_departments,&stored_contacts,input.task_type.trim(),input.title.trim(),
-                 input.details.trim(),input.status,input.priority,input.workload,effective_is_urgent as i64,
+                 details.as_ref(),input.status,input.priority,input.workload,effective_is_urgent as i64,
                 input.urgent_requester.trim(),input.urgent_reason.trim(),input.requested_deadline,input.requested_deadline_label,
                 input.internal_notes.trim(),stamp,started,completed,id]).map_err(display_error)?;
         if previous.status != input.status {
@@ -209,7 +214,7 @@ pub(super) fn save_task_on(
                  created_at,updated_at,started_at,completed_at,custom_sort_order)
                  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 params![permanent,sequence,date,&stored_departments,&stored_contacts,input.task_type.trim(),
-                 input.title.trim(),input.details.trim(),input.status,input.priority,input.workload,effective_is_urgent as i64,
+                 input.title.trim(),normalize_editable_text(&input.details).as_ref(),input.status,input.priority,input.workload,effective_is_urgent as i64,
                 input.urgent_requester.trim(),input.urgent_reason.trim(),input.requested_deadline,input.requested_deadline_label,input.internal_notes.trim(),
                 stamp,stamp,if input.status=="processing"{Some(now())}else{None},if input.status=="completed"{Some(now())}else{None},order]
             ).map_err(display_error)?;
@@ -697,7 +702,7 @@ pub(super) fn create_subtask_on_domain(
                     stored_contacts,
                     task.task_type.trim(),
                     task.title.trim(),
-                    task.details.trim(),
+                    normalize_editable_text(&task.details).as_ref(),
                     task.status,
                     task.priority,
                     task.workload,

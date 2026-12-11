@@ -15,6 +15,7 @@ import ScheduleBadge from "./ScheduleBadge";
 
 const historyWarning="这是该事项最早的有效办理记录，删除后可能改变历史周报、月报或季度统计。";
 const sourceLabel=(source:string)=>source==="manual"?"手动记录":source==="quick_action"?"快捷处理":"状态变化自动记录";
+const NOTE_MAX_LENGTH=2000;
 
 interface Props {
   task:LegalTask;
@@ -37,6 +38,7 @@ export default function TaskDetail({task,view,mergeCandidates,relationRefreshKey
   const [history,setHistory]=useState<{taskId:number;logs:TaskLog[];events:TaskWorkEvent[]}>();
   const [historyError,setHistoryError]=useState("");
   const [note,setNote]=useState("");
+  const [addingNote,setAddingNote]=useState(false);
   const logs=history?.taskId===task.id?history.logs:[];
   const events=history?.taskId===task.id?history.events:[];
   const activeTask=useRef<number|null>(null);
@@ -79,7 +81,19 @@ export default function TaskDetail({task,view,mergeCandidates,relationRefreshKey
     return ()=>{historyRequest.current+=1;};
   },[task.id,task.updatedAt,task.processingRounds,relationRefreshKey]);
   useEffect(()=>{void refreshRelations();},[task.id,task.parentTaskId,view,relationRefreshKey]);
-  const add=async()=>{if(!note.trim())return;await api.addLog(task.id,note);setNote("");await refresh();};
+  const add=async()=>{
+    if(!note.trim()||addingNote)return;
+    setAddingNote(true);
+    try{
+      await api.addLog(task.id,note);
+      setNote(current=>current===note?"":current);
+      await refresh();
+    }catch(error){
+      notify(error instanceof Error?error.message:String(error));
+    }finally{
+      setAddingNote(false);
+    }
+  };
   const saveLog=async()=>{if(editingLog===null||!editingContent.trim())return;await api.updateLog(editingLog,editingContent);setEditingLog(null);setEditingContent("");await refresh();};
   const removeLog=async(id:number)=>{if(!window.confirm("删除这条普通处理备注？"))return;await api.deleteLog(id);await refresh();};
   const removeEvent=async(event:TaskWorkEvent)=>{const impact=event.isFirstValid?`${historyWarning}\n\n`:"";if(!window.confirm(`${impact}删除这条办理记录？删除后将不再计入处理轮次和统计，但不会自动回退事项当前状态。`))return;await api.voidWorkEvent(event.id,event.isFirstValid);notify("办理记录已删除，事项当前状态未改变");await refresh();onChanged();};
@@ -164,15 +178,21 @@ export default function TaskDetail({task,view,mergeCandidates,relationRefreshKey
       </div>}
       {!relationLoading&&subtasks.length===0&&relationParentId===null&&canManageRelations&&<button type="button" className="add-first-subtask" onClick={()=>onAddSubtask(task)}><Plus size={15}/><span><strong>把当前事项作为父任务</strong><small>添加第一个子任务</small></span></button>}
     </section>
-    <section><h3>事项详情</h3><p className={task.details?"detail-copy":"muted"}>{task.details||"未填写"}</p></section>
+    <section><h3>事项详情</h3><p className={task.details?"detail-copy multiline-details":"muted"}>{task.details||"未填写"}</p></section>
     {task.isUrgent&&<section className="urgent-box"><h3>加急信息</h3><p><strong>{task.urgentRequester}</strong>：{task.urgentReason}</p></section>}
     {task.internalNotes&&<section><h3>内部备注</h3><p className="detail-copy">{task.internalNotes}</p></section>}
     {view!=="trash"&&<section className="work-events"><div className="section-heading"><div><h3>办理记录</h3></div></div>
       {events.map(event=><article className="work-event" key={event.id}><div><StatusBadge status={event.resultStatus}/><time>{formatDateTime(event.handledAt)}</time><small>{sourceLabel(event.source)} · {event.taskTypeSnapshot}</small></div>{event.note&&<p>{event.note}</p>}<span className="timeline-actions"><button className="danger" title="删除办理记录" onClick={()=>void removeEvent(event)}><Trash2 size={14}/></button></span></article>)}
       {!events.length&&<p className="muted">暂无办理记录</p>}
     </section>}
-    <section className="timeline"><h3>事项时间线</h3><div className="log-compose"><input value={note} onChange={e=>setNote(e.target.value)} placeholder="补充一条普通处理备注"/><button onClick={()=>void add()}>添加</button></div>
-      {taskTimelineEntries(logs).map(({log,text})=><article key={log.id} className="timeline-entry"><div className="timeline-meta"><time dateTime={log.createdAt}>{formatDateTime(log.createdAt)}</time>{log.logType==="note"&&<span className="timeline-actions">{editingLog===log.id?<><button title="保存" onClick={()=>void saveLog()}><Check size={14}/></button><button title="取消" onClick={()=>{setEditingLog(null);setEditingContent("");}}><X size={14}/></button></>:<><button title="编辑" onClick={()=>{setEditingLog(log.id);setEditingContent(log.content);}}><Pencil size={14}/></button><button className="danger" title="删除" onClick={()=>void removeLog(log.id)}><Trash2 size={14}/></button></>}</span>}</div>{editingLog===log.id?<textarea className="log-edit" rows={3} maxLength={2000} value={editingContent} onChange={event=>setEditingContent(event.target.value)}/>:<p>{log.activityDisplay==="voided"?<>（已作废）<del>{text}</del></>:text}</p>}</article>)}
+    <section className="timeline"><h3>事项时间线</h3>
+      <div className="log-compose">
+        <textarea rows={2} maxLength={NOTE_MAX_LENGTH} value={note} onChange={event=>setNote(event.target.value)}
+          aria-label="补充一条普通处理备注" placeholder="补充一条普通处理备注" title="最多 2000 个字符"/>
+        <button type="button" disabled={addingNote||!note.trim()} onClick={()=>void add()}>添加</button>
+      </div>
+      {note.length===NOTE_MAX_LENGTH&&<small className="muted" role="status">已达到 2000 个字符上限</small>}
+      {taskTimelineEntries(logs).map(({log,text})=><article key={log.id} className="timeline-entry"><div className="timeline-meta"><time dateTime={log.createdAt}>{formatDateTime(log.createdAt)}</time>{log.logType==="note"&&<span className="timeline-actions">{editingLog===log.id?<><button title="保存" onClick={()=>void saveLog()}><Check size={14}/></button><button title="取消" onClick={()=>{setEditingLog(null);setEditingContent("");}}><X size={14}/></button></>:<><button title="编辑" onClick={()=>{setEditingLog(log.id);setEditingContent(log.content);}}><Pencil size={14}/></button><button className="danger" title="删除" onClick={()=>void removeLog(log.id)}><Trash2 size={14}/></button></>}</span>}</div>{editingLog===log.id?<textarea className="log-edit" rows={3} maxLength={NOTE_MAX_LENGTH} aria-label="编辑普通处理备注" title="最多 2000 个字符" value={editingContent} onChange={event=>setEditingContent(event.target.value)}/>:<p className={log.logType==="note"?"timeline-note":undefined}>{log.activityDisplay==="voided"?<>（已作废）<del>{text}</del></>:text}</p>}</article>)}
       {historyError?<p role="alert">时间线读取失败 · {historyError} <button type="button" onClick={()=>void refresh()}>重试</button></p>:!logs.length&&<p className="muted">{history?.taskId===task.id?"暂无时间线记录":"正在读取时间线…"}</p>}
     </section>
     {queueDialog&&<QueueDialog task={task} reopen={queueDialog==="reopen"} onClose={()=>setQueueDialog(null)} onSaved={()=>{setQueueDialog(null);notify(queueDialog==="reopen"?"事项已重新开启并加入今日队列":"事项已加入今日队列");onChanged();}}/>}

@@ -148,7 +148,7 @@ export default function TaskForm({ task, masters, commonDepartments, commonConta
   };
 
   const enterToSave = (event: KeyboardEvent<HTMLFormElement>) => {
-    if (event.key !== "Enter" || event.shiftKey) return;
+    if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
     const target = event.target as HTMLElement;
     if (target.tagName === "TEXTAREA" || target.tagName === "BUTTON" || (target as HTMLInputElement).type === "datetime-local") return;
     event.preventDefault();
