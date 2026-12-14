@@ -81,7 +81,7 @@ function Read-Label([string]$label){
         ForEach-Object {@{name=$_.Current.Name;x=$_.Current.BoundingRectangle.X;y=$_.Current.BoundingRectangle.Y;
             width=$_.Current.BoundingRectangle.Width;height=$_.Current.BoundingRectangle.Height}})
     $rect=$button.Current.BoundingRectangle
-    @{name=$button.Current.Name;width=$rect.Width;height=$rect.Height;left=$rect.Left;right=$rect.Right;items=$descendants}
+    @{name=$button.Current.Name;width=$rect.Width;height=$rect.Height;left=$rect.Left;top=$rect.Top;right=$rect.Right;items=$descendants}
 }
 function Record-View([string]$name){
     Focus-VerifiedProduct $gui.Id
@@ -89,6 +89,32 @@ function Record-View([string]$name){
     Describe-ProductControls $window $name
     $screen=Save-WizardSnapshot $window $name
     @{screen=$screen;queue=(Read-Label '待办队列');deferred=(Read-Label '暂缓事项');archive=(Read-Label '历史归档')}
+}
+function Measure-LabelInk($view,$button){
+    # WebView2 can expose a single accessible button, with no child Text nodes.
+    # Use its actual screen rectangle and the captured bitmap to measure the four glyphs.
+    $scale=$button.height/42.0
+    $left=[int]($button.left-$view.screen.x+38*$scale)
+    $right=[int]($button.left-$view.screen.x+99*$scale)
+    $top=[int]($button.top-$view.screen.y)
+    $image=[Drawing.Bitmap]::new((Join-Path $OutputDirectory $view.screen.file))
+    $minX=$image.Width
+    $minY=$image.Height
+    $maxX=$maxY=-1
+    try{
+        for($x=$left;$x -lt $right;$x++){
+            for($y=$top;$y -lt $top+$button.height;$y++){
+                $pixel=$image.GetPixel($x,$y)
+                if($pixel.R -lt 150 -and $pixel.G -lt 160 -and $pixel.B -lt 190){
+                    $minX=[Math]::Min($minX,$x)
+                    $minY=[Math]::Min($minY,$y)
+                    $maxX=[Math]::Max($maxX,$x)
+                    $maxY=[Math]::Max($maxY,$y)
+                }
+            }
+        }
+    }finally{$image.Dispose()}
+    @{width=$maxX-$minX+1;height=$maxY-$minY+1;scale=$scale;left=$minX;top=$minY}
 }
 function Set-SyntheticVolume([string]$mode){
     Assert-Lab (!(Get-Process -Name 'in-line','in-line-cli','in-line-mcp' -ErrorAction SilentlyContinue)) 'Only a stopped synthetic Windows fixture will be seeded.'
@@ -122,7 +148,15 @@ try{
         $result.large.archive.name -match '历史归档\s*301') 'Actual native navigation shows all expected real product counts.'
     $deferred=@($result.large.deferred.items|Where-Object name -ceq '暂缓事项')
     $archive=@($result.large.archive.items|Where-Object name -ceq '历史归档')
-    Assert-Lab ($deferred.Count -eq 1 -and $archive.Count -eq 1 -and $deferred[0].height -le $archive[0].height+2) 'The actual deferred title occupies the same single line as the existing archive label.'
+    $result.deferredInk=Measure-LabelInk $result.large $result.large.deferred
+    $result.archiveInk=Measure-LabelInk $result.large $result.large.archive
+    foreach($ink in @($result.deferredInk,$result.archiveInk)){
+        Assert-Lab ($ink.width -ge 48*$ink.scale -and $ink.height -ge 9*$ink.scale -and $ink.height -le 19*$ink.scale) 'All four glyphs occupy one visible text line in the actual installed screenshot.'
+    }
+    Assert-Lab ($result.deferredInk.height -le $result.archiveInk.height+3) 'Deferred and archive labels have the same single-line ink height.'
+    if($deferred.Count -or $archive.Count){
+        Assert-Lab ($deferred.Count -eq 1 -and $archive.Count -eq 1 -and $deferred[0].height -le $archive[0].height+2) 'The actual deferred title occupies the same single line as the existing archive label.'
+    }
     Assert-Lab ($result.large.deferred.width -gt $result.small.deferred.width+4 -and
         $result.large.deferred.height -le $result.large.archive.height+2) 'The navigation widens for the real count badges while retaining the same row height.'
     Exit-FromTray $gui
