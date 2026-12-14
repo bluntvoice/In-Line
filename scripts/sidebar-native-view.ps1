@@ -50,10 +50,8 @@ function Start-SidebarGui([string]$label){
     $program
 }
 function Fill-SyntheticEditor([string]$name,[string]$value,[switch]$Choose){
-    $root=Get-ProductWindow $gui.Id
-    $field=$root.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition) |
-        Where-Object {$_.Current.IsEnabled -and $_.Current.Name -match $name -and $_.Current.ControlType.ProgrammaticName -in 'ControlType.Edit','ControlType.ComboBox'} |
-        Select-Object -First 1
+    $kind=if ($name -eq '一句话说明|事项标题') {'Edit'} else {'ComboBox'}
+    $field=Get-WebControl $gui.Id $name $kind
     Assert-Lab ($null -ne $field) "Found synthetic fixture field $name."
     Focus-VerifiedProduct $gui.Id
     $field.SetFocus()
