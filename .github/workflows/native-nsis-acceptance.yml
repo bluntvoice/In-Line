@@ -30,6 +30,62 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  final-package:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'bluntvoice/In-Line' && github.ref == 'refs/heads/diagnostics/v050-f5-r1-phase6-20261214' && inputs.product_ref == '73bbc2c3eca0b6dc1b31fa2e06055226a8add361' && inputs.f5_package_run == '49197178968'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        scenario: [fresh, single, multiple, desktop, tray, uninstall, foreign-user, retry, helper-exit, gui-retry, write-fault, gui-write, v8, v15, v16, f5-retry, history-fresh, history-v8, history-v15, history-v16, activity, about, text, protocol, ime, sidebar]
+    env:
+      CASE_NAME: ${{ matrix.scenario }}
+      PRODUCT_REF: ${{ inputs.product_ref }}
+      BUILD_RUN: ${{ inputs.f5_package_run }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: Verify the exact formal installer and original upgrade sources
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: ./scripts/final-verify.ps1
+      - name: Exercise the installed release candidate in an isolated desktop
+        shell: pwsh
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          $env:HISTORY = $env:CASE_NAME -replace '^history-', ''
+          $env:PHASE5_NATIVE_CASE = $env:CASE_NAME
+          switch -Regex ($env:CASE_NAME) {
+            '^history-' { ./scripts/phase2-native-uia.ps1 }
+            '^activity$' { ./scripts/phase3-native-activity.ps1 }
+            '^about$' { ./scripts/phase4-native-about.ps1 }
+            '^(text|protocol)$' { ./scripts/phase5-native-text.ps1 }
+            '^ime$' { ./scripts/final-ime.ps1 }
+            '^sidebar$' { ./scripts/sidebar-native-view.ps1 }
+            default {
+              $scenario = $env:CASE_NAME -replace '^f5-', ''
+              pwsh -NoProfile -STA -File scripts/final-nsis.ps1 -Scenario $scenario -ProductCommit $env:PRODUCT_REF -PackageDirectory "$env:RUNNER_TEMP/final-verified" -OutputDirectory "$env:GITHUB_WORKSPACE/final-evidence"
+              if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            }
+          }
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: final-${{ matrix.scenario }}-${{ github.run_attempt }}
+          path: final-evidence/**
+          if-no-files-found: error
+          retention-days: 30
+
+
   metadata-components:
     if: github.event_name == 'workflow_dispatch' && (inputs.f5_package_run == '' || (github.repository == 'bluntvoice/In-Line' && github.ref == 'refs/heads/codex/v050-f1-f2-f3'))
     runs-on: windows-2025
