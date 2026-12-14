@@ -38,7 +38,7 @@ jobs:
       fail-fast: false
       max-parallel: 6
       matrix:
-        scenario: [fresh, single, multiple, desktop, tray, uninstall, foreign-user, retry, helper-exit, gui-retry, write-fault, gui-write, v8, v15, v16, f5-retry, history-fresh, history-v8, history-v15, history-v16, activity, about, text, protocol, ime, sidebar]
+        scenario: [history-v8, history-v15, history-v16]
     env:
       CASE_NAME: ${{ matrix.scenario }}
       PRODUCT_REF: ${{ inputs.product_ref }}

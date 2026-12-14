@@ -185,9 +185,22 @@ function Test-CurrentRounds {
     $newState=Invoke-Fixture 'snapshot'
     $newWork=@($newState.rows | Where-Object { $_.log_type -ceq 'work' -and $_.id -gt $edited.id -and $_.task_id -eq $edited.task_id })
     Assert-Lab ($newWork.Count -eq 2 -and $newWork[0].operation_id -cne $newWork[1].operation_id) 'actual GUI generated two independent processing rounds'
+    $result.linkEvidence=@{rawWork=$newWork;events=$newState.work;queue=@($newState.rows|Where-Object log_type -ceq 'queue')}
+    $operations=@()
+    $events=@()
     foreach($row in $newWork){
-        Assert-Lab ($row.operation_id -cmatch '^timeline:v2:' -and @($newState.rows | Where-Object { $_.operation_id -ceq $row.operation_id -and $_.log_type -ceq 'queue' }).Count -eq 1) 'actual v2 processing round and related queue exit are linked'
+        $link=[regex]::Match($row.operation_id,'^(timeline:v2:[a-f0-9]{32}:([1-9][0-9]*))\|work-event:v1:([a-f0-9]{32}):([1-9][0-9]*)$')
+        Assert-Lab ($link.Success -and $link.Groups[2].Value -ceq [string]$row.task_id) 'An actual GUI work entry retains the complete v2 task identity and structured activity reference'
+        $operation=$link.Groups[1].Value
+        $eventId=[long]$link.Groups[4].Value
+        $operations+=$operation
+        $events+=$eventId
+        $exits=@($newState.rows | Where-Object { $_.operation_id -ceq $operation -and $_.log_type -ceq 'queue' })
+        Assert-Lab ($exits.Count -eq 1 -and $exits[0].task_id -eq $row.task_id -and $exits[0].id -gt $edited.id) 'actual v2 processing round and related queue exit are linked'
+        $matched=@($newState.work|Where-Object { $_.id -eq $eventId -and $_.task_id -eq $row.task_id -and !$_.voided_at })
+        Assert-Lab ($matched.Count -eq 1 -and $matched[0].source -ceq 'quick_action') 'Each new reference resolves to its actual non-void quick action on this task'
     }
+    Assert-Lab ($operations[0] -cne $operations[1] -and $events[0] -ne $events[1]) 'Both underlying v2 operation identities and both activity IDs are distinct'
     $result.newWork=$newWork
     $result.editedNote=$edited
     Scroll-Detail

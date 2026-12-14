@@ -219,7 +219,7 @@ function snapshot(path = database) {
       ' FROM task_logs ORDER BY id').all();
     const tasks = db.prepare('SELECT id,permanent_number,daily_sequence,ticket_date,status,title FROM tasks ORDER BY id').all();
     const queue = db.prepare('SELECT id,task_id,queue_date,daily_sequence,closed_at FROM task_queue_entries ORDER BY id').all();
-    const work = db.prepare('SELECT task_id,result_status,handled_at,voided_at FROM task_work_events ORDER BY id').all();
+    const work = db.prepare('SELECT id,task_id,result_status,handled_at,voided_at,source FROM task_work_events ORDER BY id').all();
     assert.equal(integrity, 'ok');
     assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
     return { schema, rows, tasks, work, queue, logHash: hash(JSON.stringify(rows)), integrity };
