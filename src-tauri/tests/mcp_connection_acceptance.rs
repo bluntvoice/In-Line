@@ -1067,3 +1067,401 @@ async fn ro1_readonly_denies_side_effects_and_stays_connected() {
     c.eof().await;
     check("after_eof");
 }
+
+fn ro1b_scope(departments: &[&str]) -> Scope {
+    Scope {
+        departments: Some(departments.iter().map(|s| s.to_string()).collect()),
+        task_types: Some(vec!["T".into()]),
+    }
+}
+
+fn ro1b_grant(f: &Fixture, name: &str, departments: &[&str]) -> Credentials {
+    let issued = f
+        .security
+        .grant(Grant {
+            name: name.into(),
+            permissions: Permissions::default(),
+            scope: ro1b_scope(departments),
+        })
+        .unwrap();
+    Credentials {
+        client_id: issued.client_id,
+        token: issued.token,
+    }
+}
+
+fn ro1b_page() -> Value {
+    json!({"limit":1,"projection":["id"]})
+}
+
+fn ro1b_report() -> Value {
+    json!({"startDate":"2026-12-07","endDate":"2026-12-13","timezoneOffsetMinutes":480})
+}
+
+// A positive replay before each change proves the cursor was usable. Never print
+// cursor or snapshot values, including in assertions.
+async fn ro1b_pages(c: &mut Connection, revision: u64, ids: &[i64]) -> (Value, Value) {
+    let first = ok(c.call("query_tasks", ro1b_page()).await);
+    assert_eq!(first["meta"]["authorizationRevision"], revision);
+    assert_eq!(first["total"], ids.len());
+    assert!(first["items"] == json!([{"id":ids[0]}]));
+    assert_eq!(first["hasMore"], true);
+    assert!(first["nextCursor"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(first["meta"]["snapshotId"].is_string());
+    let mut next = ro1b_page();
+    next["cursor"] = first["nextCursor"].clone();
+    let mut snapshot = ro1b_page();
+    snapshot["snapshot"] = first["meta"]["snapshotId"].clone();
+    let second = ok(c.call("query_tasks", next.clone()).await);
+    assert!(second["meta"]["snapshotId"] == snapshot["snapshot"]);
+    assert_eq!(second["meta"]["authorizationRevision"], revision);
+    assert_eq!(second["offset"], 1);
+    assert!(second["items"] == json!([{"id":ids[1]}]));
+    assert_eq!(second["hasMore"], ids.len() > 2);
+    if ids.len() == 2 {
+        assert!(second.get("nextCursor") == Some(&Value::Null));
+    }
+    record(
+        "ro1b_pages_verified",
+        json!({"case":c.case,"pid":c.child.id(),"revision":revision,"total":ids.len()}),
+    );
+    (next, snapshot)
+}
+
+async fn ro1b_warm_report(c: &mut Connection, revision: u64, scope: Scope) -> Value {
+    let fresh = ok(c.call("get_report_summary", ro1b_report()).await);
+    assert_eq!(fresh["meta"]["cache"]["reused"], false);
+    assert_eq!(fresh["meta"]["cache"]["stored"], true);
+    assert_eq!(fresh["meta"]["authorizationRevision"], revision);
+    assert!(fresh["coverage"]["scope"] == json!(scope));
+    let mut args = ro1b_report();
+    args["snapshot"] = fresh["meta"]["snapshotId"].clone();
+    assert!(args["snapshot"].is_string());
+    let cached = ok(c.call("get_report_summary", ro1b_report()).await);
+    assert_eq!(cached["meta"]["cache"]["reused"], true);
+    assert_eq!(cached["meta"]["authorizationRevision"], revision);
+    assert!(cached["meta"]["snapshotId"] == args["snapshot"]);
+    assert!(cached["coverage"] == fresh["coverage"]);
+    assert!(cached["statistics"] == fresh["statistics"]);
+    record(
+        "ro1b_report_verified",
+        json!({"case":c.case,"pid":c.child.id(),"revision":revision,"freshThenHit":true}),
+    );
+    args
+}
+
+async fn ro1b_reject(c: &mut Connection, step: &str, tool: &str, args: Value, code: &str) {
+    let body = c.call(tool, args).await;
+    assert_eq!(body["error"]["retryable"], false);
+    denied(body, code);
+    record(
+        "ro1b_blocked",
+        json!({"case":c.case,"pid":c.child.id(),"step":step,"tool":tool,"code":code}),
+    );
+}
+
+// The control uses the same host service without another simultaneous child.
+// An independent fresh read may succeed even when a global revision invalidates old pages.
+fn ro1b_control(f: &Fixture, control: &Credentials, visible: i64, step: &str) {
+    let page = service::execute(&f.security, &f.db, control, "query_tasks", ro1b_page()).unwrap();
+    assert_eq!(page["total"], 1);
+    assert!(page["items"] == json!([{"id":visible}]));
+    assert_eq!(page["hasMore"], false);
+    record(
+        "ro1b_control",
+        json!({"case":f.case,"step":step,"onlyDepartmentB":true,
+            "revision":page["meta"]["authorizationRevision"]}),
+    );
+}
+
+fn ro1b_outputs(f: &Fixture) -> std::collections::BTreeMap<PathBuf, [u8; 32]> {
+    let (mut files, _) = ro1_files(f);
+    // Intentional changes to the synthetic grant are checked via capabilities
+    // and the persisted revision, independently of the business database.
+    assert!(files
+        .remove(std::path::Path::new("security/authorization.dpapi"))
+        .is_some());
+    files
+}
+
+#[tokio::test]
+async fn ro1_inflight_scope_change_blocks_stale_pages_and_reports() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // A private dispatcher is needed only here. Run the real service, narrow
+    // the grant after materialization, and let the normal IPC reply path decide
+    // whether the result can leave the host. No sleeps or manufactured errors.
+    let root =
+        std::env::temp_dir().join(format!("inline-p2d-{}", platform::random_secret().unwrap()));
+    std::fs::create_dir_all(root.join("codex")).unwrap();
+    let f = Fixture {
+        case: "RO1B-scope",
+        security: Arc::new(Security::open_at(root.join("security")).unwrap()),
+        db: Arc::new(Database::open_at(root.join("synthetic.db")).unwrap()),
+        root,
+    };
+    let a = f.seed("合同初审", "RO-A");
+    let b = f.seed("合同补充材料", "RO-B");
+    let a2 = f.seed("合同复核", "RO-A");
+    let owner = ro1b_grant(&f, "限域测试", &["RO-A", "RO-B"]);
+    let control = ro1b_grant(&f, "对照测试", &["RO-B"]);
+    let owner_id = owner.client_id.clone();
+    let armed = Arc::new(AtomicBool::new(false));
+    let trigger = armed.clone();
+    let security = f.security.clone();
+    let db = f.db.clone();
+    ipc::start(
+        f.security.clone(),
+        Arc::new(move |creds, tool, args| {
+            let page = service::execute(&security, &db, creds, tool, args)?;
+            if trigger.swap(false, Ordering::SeqCst) {
+                assert!(creds.client_id == owner_id && tool == "query_tasks");
+                assert_eq!(page["offset"], 1);
+                assert!(page["items"] == json!([{"id":b}]));
+                security.update_client(&owner_id, Permissions::default(), ro1b_scope(&["RO-A"]))?;
+                record(
+                    "ro1b_narrowed_before_reply",
+                    json!({"case":"RO1B-scope","excludedRowMaterialized":true}),
+                );
+            }
+            Ok(page)
+        }),
+    )
+    .unwrap();
+    let observer = ro1_observer(&f);
+    let initial = ro1_database(&observer);
+    let outputs = ro1b_outputs(&f);
+    let revision = f.security.view().unwrap().revision;
+    ro1b_control(&f, &control, b, "before");
+    let mut c = Connection::open(&f, Some(&owner)).await;
+    let pid = c.child.id().unwrap();
+    let caps = ok(c.call("get_capabilities", json!({})).await);
+    assert!(caps["clientId"] == owner.client_id);
+    assert!(caps["scope"] == json!(ro1b_scope(&["RO-A", "RO-B"])));
+    assert_eq!(
+        caps["permissions"],
+        json!({"regularRead":true,"fullRead":false,"write":false})
+    );
+    let (next, snapshot) = ro1b_pages(&mut c, revision, &[a, b, a2]).await;
+    let report = ro1b_warm_report(&mut c, revision, ro1b_scope(&["RO-A", "RO-B"])).await;
+    let cross = service::execute(&f.security, &f.db, &control, "query_tasks", next.clone());
+    assert!(matches!(cross, Err(e) if e.code == "cursor_invalid"));
+    record(
+        "ro1b_cross_client",
+        json!({"case":f.case,"code":"cursor_invalid"}),
+    );
+
+    armed.store(true, Ordering::SeqCst);
+    let changed = "authorization_changed";
+    ro1b_reject(&mut c, "inflight", "query_tasks", next.clone(), changed).await;
+    assert!(!armed.load(Ordering::SeqCst));
+    c.still_running(pid);
+    ro1_identity(&mut c, &owner, revision + 1).await;
+    // Check stale handles before any fresh query can evict their snapshots.
+    ro1b_reject(&mut c, "old_cursor", "query_tasks", next, changed).await;
+    ro1b_reject(&mut c, "old_snapshot", "query_tasks", snapshot, changed).await;
+    ro1b_reject(
+        &mut c,
+        "old_report",
+        "get_report_summary",
+        report.clone(),
+        changed,
+    )
+    .await;
+    let fresh = ro1b_warm_report(&mut c, revision + 1, ro1b_scope(&["RO-A"])).await;
+    assert!(fresh["snapshot"] != report["snapshot"]);
+    ro1b_pages(&mut c, revision + 1, &[a, a2]).await;
+    ro1b_control(&f, &control, b, "narrowed");
+    c.still_running(pid);
+    c.eof().await;
+    assert_eq!(
+        Security::read_at(&f.root.join("security"))
+            .unwrap()
+            .revision,
+        revision + 1
+    );
+    assert!(ro1_database(&observer) == initial && ro1b_outputs(&f) == outputs);
+    record(
+        "ro1b_unchanged",
+        json!({"case":f.case,"grantRevisions":1,"business":true,"outputs":true}),
+    );
+}
+
+#[tokio::test]
+async fn ro1_pause_restart_rotation_and_revocation_guard_readonly_pages() {
+    let f = Fixture::new("RO1B-lifecycle");
+    let a = f.seed("合同初审", "RO-A");
+    let b = f.seed("合同补充材料", "RO-B");
+    let a2 = f.seed("合同复核", "RO-A");
+    let owner = ro1b_grant(&f, "变更测试", &["RO-A"]);
+    let control = ro1b_grant(&f, "对照测试", &["RO-B"]);
+    let observer = ro1_observer(&f);
+    let initial = ro1_database(&observer);
+    let outputs = ro1b_outputs(&f);
+    let revision = f.security.view().unwrap().revision;
+    ro1b_control(&f, &control, b, "before");
+    let mut c = Connection::open(&f, Some(&owner)).await;
+    let pid = c.child.id().unwrap();
+    ro1_identity(&mut c, &owner, revision).await;
+    let (before_pause, _) = ro1b_pages(&mut c, revision, &[a, a2]).await;
+    let report = ro1b_warm_report(&mut c, revision, ro1b_scope(&["RO-A"])).await;
+
+    f.security.pause(true).unwrap();
+    ro1b_reject(
+        &mut c,
+        "paused_page",
+        "query_tasks",
+        before_pause.clone(),
+        "paused",
+    )
+    .await;
+    ro1b_reject(
+        &mut c,
+        "paused_cache",
+        "get_report_summary",
+        ro1b_report(),
+        "paused",
+    )
+    .await;
+    let paused = service::execute(&f.security, &f.db, &control, "query_tasks", ro1b_page());
+    assert!(matches!(paused, Err(e) if e.code == "paused"));
+    record(
+        "ro1b_global_pause",
+        json!({"case":f.case,"control":"paused"}),
+    );
+    c.still_running(pid);
+    c.eof().await;
+
+    // A new sidecar with the same credentials must still observe the pause.
+    assert!(Security::read_at(&f.root.join("security")).unwrap().paused);
+    let mut c = Connection::open(&f, Some(&owner)).await;
+    let pid = c.child.id().unwrap();
+    ro1b_reject(
+        &mut c,
+        "restart_paused",
+        "query_tasks",
+        ro1b_page(),
+        "paused",
+    )
+    .await;
+    f.security.pause(false).unwrap();
+    let changed = "authorization_changed";
+    ro1_identity(&mut c, &owner, revision + 2).await;
+    ro1b_reject(&mut c, "resumed_page", "query_tasks", before_pause, changed).await;
+    ro1b_reject(
+        &mut c,
+        "resumed_report",
+        "get_report_summary",
+        report.clone(),
+        changed,
+    )
+    .await;
+    let resumed = ro1b_warm_report(&mut c, revision + 2, ro1b_scope(&["RO-A"])).await;
+    assert!(resumed["snapshot"] != report["snapshot"]);
+    let (before_rotation, _) = ro1b_pages(&mut c, revision + 2, &[a, a2]).await;
+    ro1b_control(&f, &control, b, "resumed");
+
+    let issued = f.security.rotate(&owner.client_id).unwrap();
+    assert!(issued.client_id == owner.client_id && issued.token != owner.token);
+    let rotated = Credentials {
+        client_id: issued.client_id,
+        token: issued.token,
+    };
+    let stale = "unauthenticated";
+    ro1b_reject(
+        &mut c,
+        "old_token_page",
+        "query_tasks",
+        before_rotation.clone(),
+        stale,
+    )
+    .await;
+    ro1b_reject(
+        &mut c,
+        "old_token_cache",
+        "get_report_summary",
+        ro1b_report(),
+        stale,
+    )
+    .await;
+    ro1b_reject(
+        &mut c,
+        "old_token_caps",
+        "get_capabilities",
+        json!({}),
+        stale,
+    )
+    .await;
+    c.still_running(pid);
+    c.eof().await;
+
+    let mut c = Connection::open(&f, Some(&rotated)).await;
+    let pid = c.child.id().unwrap();
+    ro1_identity(&mut c, &rotated, revision + 3).await;
+    ro1b_reject(
+        &mut c,
+        "new_token_old_page",
+        "query_tasks",
+        before_rotation,
+        changed,
+    )
+    .await;
+    ro1b_reject(
+        &mut c,
+        "new_token_old_report",
+        "get_report_summary",
+        resumed.clone(),
+        changed,
+    )
+    .await;
+    let current = ro1b_warm_report(&mut c, revision + 3, ro1b_scope(&["RO-A"])).await;
+    assert!(current["snapshot"] != resumed["snapshot"]);
+    let (before_revoke, _) = ro1b_pages(&mut c, revision + 3, &[a, a2]).await;
+    ro1b_control(&f, &control, b, "rotated");
+
+    f.security.revoke(&rotated.client_id).unwrap();
+    ro1b_reject(
+        &mut c,
+        "revoked_page",
+        "query_tasks",
+        before_revoke,
+        "revoked",
+    )
+    .await;
+    ro1b_reject(
+        &mut c,
+        "revoked_cache",
+        "get_report_summary",
+        ro1b_report(),
+        "revoked",
+    )
+    .await;
+    ro1b_reject(
+        &mut c,
+        "revoked_fresh",
+        "query_tasks",
+        ro1b_page(),
+        "revoked",
+    )
+    .await;
+    ro1b_reject(
+        &mut c,
+        "revoked_caps",
+        "get_capabilities",
+        json!({}),
+        "revoked",
+    )
+    .await;
+    ro1b_control(&f, &control, b, "revoked");
+    c.still_running(pid);
+    c.eof().await;
+    let persisted = Security::read_at(&f.root.join("security")).unwrap();
+    assert_eq!(persisted.revision, revision + 4);
+    assert!(matches!(persisted.authorize(&rotated), Err(e) if e.code == "revoked"));
+    assert!(persisted.authorize(&control).is_ok());
+    assert!(ro1_database(&observer) == initial && ro1b_outputs(&f) == outputs);
+    record(
+        "ro1b_unchanged",
+        json!({"case":f.case,"grantRevisions":4,"business":true,"outputs":true}),
+    );
+}
