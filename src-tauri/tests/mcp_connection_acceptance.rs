@@ -673,3 +673,397 @@ async fn p2d_d04_original_connection_enforces_live_intersection_scope_pause_and_
     original.eof().await;
     control.eof().await;
 }
+
+fn ro1_fixture(case: &'static str) -> (Fixture, Credentials, i64) {
+    let f = Fixture::new(case);
+    let visible = f.seed("合同复核", "RO-A");
+    f.seed("合同复核", "RO-B");
+    let other_type: TaskInput = serde_json::from_value(json!({
+        "title":"材料清点","department":"RO-A","departments":["RO-A"],
+        "contact":"合成联系人","contacts":["合成联系人"],"taskType":"U",
+        "details":"限域外详情","internalNotes":"限域外备注",
+        "status":"pending","priority":"normal","workload":"standard","isUrgent":false,
+        "urgentRequester":"","urgentReason":""
+    }))
+    .unwrap();
+    f.db.save_task(other_type).unwrap();
+    let issued = f
+        .security
+        .grant(Grant {
+            name: "合成只读客户端".into(),
+            permissions: Permissions {
+                regular_read: true,
+                full_read: false,
+                write: false,
+            },
+            scope: Scope {
+                departments: Some(vec!["RO-A".into()]),
+                task_types: Some(vec!["T".into()]),
+            },
+        })
+        .unwrap();
+    let credentials = Credentials {
+        client_id: issued.client_id,
+        token: issued.token,
+    };
+    (f, credentials, visible)
+}
+
+async fn ro1_identity(c: &mut Connection, credentials: &Credentials, revision: u64) {
+    let caps = ok(c.call("get_capabilities", json!({})).await);
+    assert!(caps["clientId"] == credentials.client_id, "identity drift");
+    assert_eq!(caps["authorizationRevision"], revision);
+    assert_eq!(caps["softwareVersion"], "0.5.0");
+    assert_eq!(caps["mcpVersion"], 1);
+    assert_eq!(caps["schemaVersion"], 16);
+    assert_eq!(caps["verificationScope"], "thisToolCall");
+    assert_eq!(caps["connectionVerified"], true);
+    assert_eq!(caps["transport"], "stdio");
+    assert_eq!(
+        caps["permissions"],
+        json!({"regularRead":true,"fullRead":false,"write":false})
+    );
+    assert_eq!(
+        caps["scope"],
+        json!({"departments":["RO-A"],"taskTypes":["T"]})
+    );
+    let build = in_line_lib::mcp::build_identity::current();
+    assert_eq!(caps["build"], build);
+    assert_eq!(caps["sidecarBuild"], build);
+    if let Some(sha) = option_env!("GITHUB_SHA") {
+        assert_eq!(caps["commit"], sha);
+    }
+}
+
+async fn ro1_known_read(c: &mut Connection, visible: i64, revision: u64) {
+    // No ID filter: both the same title in RO-B and type U in RO-A must be excluded.
+    let page = ok(c
+        .call("query_tasks", json!({"projection":["id","title"]}))
+        .await);
+    assert_eq!(page["meta"]["authorizationRevision"], revision);
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["hasMore"], false);
+    assert_eq!(page.get("nextCursor"), Some(&Value::Null));
+    assert!(page["items"] == json!([{"id":visible,"title":"合同复核"}]));
+}
+
+#[tokio::test]
+async fn ro1_readonly_cold_start_queries_are_stable() {
+    use std::time::Instant;
+    for case in ["RO1-cold-1", "RO1-cold-2", "RO1-cold-3"] {
+        let (f, credentials, visible) = ro1_fixture(case);
+        let revision = f.security.view().unwrap().revision;
+        let observer = ro1_observer(&f);
+        let initial = ro1_database(&observer);
+        record("ro1_cold_start", json!({"case":case}));
+        let start = Instant::now();
+        let mut c = Connection::open(&f, Some(&credentials)).await;
+        let pid = c.child.id().unwrap();
+        ro1_identity(&mut c, &credentials, revision).await;
+        record(
+            "ro1_ready",
+            json!({"case":case,"pid":pid,"elapsedMs":start.elapsed().as_millis()}),
+        );
+        for attempt in 1..=10 {
+            record(
+                "ro1_read_start",
+                json!({"case":case,"attempt":attempt,"pid":pid}),
+            );
+            let read = Instant::now();
+            ro1_known_read(&mut c, visible, revision).await;
+            let elapsed = read.elapsed();
+            c.still_running(pid);
+            record(
+                "ro1_read_correct",
+                json!({"case":case,"pid":pid,"attempt":attempt,"elapsedUs":elapsed.as_micros(),
+                    "sinceStartMs":start.elapsed().as_millis(),"extraAttempts":0}),
+            );
+        }
+        let empty = ok(c
+            .call(
+                "query_tasks",
+                json!({"filters":{"departments":["RO-EMPTY"]},"projection":["id","title"]}),
+            )
+            .await);
+        assert_eq!(empty["total"], 0);
+        assert!(empty["items"] == json!([]));
+        assert_eq!(empty["hasMore"], false);
+        assert_eq!(empty.get("nextCursor"), Some(&Value::Null));
+        denied(
+            c.call("query_tasks", json!({"projection":["id","details"]}))
+                .await,
+            "forbidden",
+        );
+        ro1_identity(&mut c, &credentials, revision).await;
+        c.still_running(pid);
+        c.eof().await;
+        assert!(
+            ro1_database(&observer) == initial,
+            "read modified synthetic DB"
+        );
+    }
+}
+
+fn ro1_observer(f: &Fixture) -> rusqlite::Connection {
+    rusqlite::Connection::open_with_flags(
+        f.root.join("synthetic.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap()
+}
+
+// Compare the same read-only observer's data_version across calls to catch even
+// a commit that restores the original row counts. Never log database contents.
+fn ro1_database(db: &rusqlite::Connection) -> (i64, [u8; 32]) {
+    let version = db
+        .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+        .unwrap();
+    let counts = db
+        .query_row(
+            "SELECT (SELECT count(*) FROM tasks),
+                    (SELECT count(*) FROM mcp_undo_requests),
+                    (SELECT count(*) FROM mcp_batch_approvals),
+                    (SELECT count(*) FROM mcp_artifact_jobs),
+                    (SELECT count(*) FROM mcp_ai_audit),
+                    (SELECT count(*) FROM mcp_receipts)",
+            [],
+            |row| {
+                (0..6)
+                    .map(|i| row.get::<usize, i64>(i))
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            },
+        )
+        .unwrap();
+    assert_eq!(counts, [3, 0, 0, 0, 0, 0]);
+    let mut tables = db
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+        .unwrap();
+    let mut hash = Sha256::new();
+    for table in tables.query_map([], |r| r.get::<_, String>(0)).unwrap() {
+        let name = table.unwrap();
+        assert!(name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+        hash.update(name.as_bytes());
+        let mut query = db
+            .prepare(&format!("SELECT * FROM {name} ORDER BY rowid"))
+            .unwrap();
+        let columns = query.column_count();
+        let mut rows = query.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            for i in 0..columns {
+                let field = format!("{:?}", row.get_ref(i).unwrap());
+                hash.update(field.len().to_le_bytes());
+                hash.update(field.as_bytes());
+            }
+        }
+    }
+    (version, hash.finalize().into())
+}
+
+// SQLite is checked logically above. Only the specific bounded technical
+// diagnostic record may change. Include authorization, saved searches, jobs,
+// and every backup/export or unexpected file in the private fixture tree.
+fn ro1_files(f: &Fixture) -> (std::collections::BTreeMap<PathBuf, [u8; 32]>, u64) {
+    let mut diagnostic_bytes = 0;
+    use std::os::windows::fs::MetadataExt;
+    let mut files = std::collections::BTreeMap::new();
+    let mut pending = vec![f.root.clone()];
+    let diagnostic = f
+        .root
+        .join("security/diagnostics")
+        .join(format!("{}.json", "0".repeat(64)));
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            assert_eq!(
+                meta.file_attributes() & 0x400,
+                0,
+                "unexpected reparse point"
+            );
+            if meta.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            assert!(meta.is_file());
+            if path == diagnostic {
+                diagnostic_bytes = meta.len();
+                assert!(diagnostic_bytes <= 8 * 1024 * 1024);
+                continue;
+            }
+            let relative = path.strip_prefix(&f.root).unwrap();
+            if ["synthetic.db", "synthetic.db-wal", "synthetic.db-shm"]
+                .iter()
+                .any(|name| relative == std::path::Path::new(name))
+            {
+                continue;
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            files.insert(relative.to_owned(), Sha256::digest(bytes).into());
+        }
+    }
+    (files, diagnostic_bytes)
+}
+
+fn ro1_intent(key: &str, mut args: Value) -> Value {
+    args["idempotencyKey"] = json!(key);
+    args["intent"] = json!({"summary":"验证只读限制","explicitUserRequest":true});
+    args["reason"] = json!("合成权限测试");
+    args
+}
+
+// Service-level gates can reject a call before parsing its inner arguments.
+// Validate the wire shapes independently, including the nested export.
+fn ro1_requests(prefs: &Value) -> Vec<(&'static str, &'static str, Value)> {
+    use in_line_lib::mcp::{job_types::JobsArgs, query_types::SavedQueryArgs, write_types::*};
+    let create = json!({"action":"create","task":{"title":"待核对清单",
+        "departments":["RO-A"],"contacts":["合成联系人"],"taskType":"T"}});
+    let batch = |action: &str| {
+        ro1_intent(
+            action,
+            json!({"action":action,"operations":[{"operation":create}]}),
+        )
+    };
+    let base = &prefs["preferences"]["week_start_day"];
+    let new_day = if base == "sunday" { "monday" } else { "sunday" };
+    let version = prefs["fieldVersions"]["week_start_day"].as_i64().unwrap();
+    let patch = json!({"action":"patch","patch":{"week_start_day":new_day},
+        "fieldBase":{"week_start_day":base},"fieldVersions":{"week_start_day":version}});
+    let export = |key: &str, format: &str| {
+        ro1_intent(
+            key,
+            json!({"action":"export","format":format,"projection":["id","title"]}),
+        )
+    };
+    let requests = vec![
+        (
+            "create",
+            "mutate_task",
+            ro1_intent("create", create.clone()),
+        ),
+        ("dryRun", "batch_mutate", batch("dryRun")),
+        ("apply", "batch_mutate", batch("apply")),
+        // Gate before target lookup only. There is no prior authorized MCP write.
+        (
+            "undo",
+            "request_undo",
+            ro1_intent("undo", json!({"auditId":1})),
+        ),
+        ("patch", "manage_preferences", ro1_intent("patch", patch)),
+        (
+            "save",
+            "manage_saved_query",
+            json!({"action":"save","name":"新增筛选",
+            "filters":{"departments":["RO-A"]},"projection":["id"],"explicitIntent":true}),
+        ),
+        (
+            "delete",
+            "manage_saved_query",
+            json!({"action":"delete","name":"已有筛选",
+            "explicitIntent":true}),
+        ),
+        (
+            "backup",
+            "manage_business_data",
+            ro1_intent("backup", json!({"action":"backup"})),
+        ),
+        ("csv", "manage_business_data", export("csv", "csv")),
+        ("json", "manage_business_data", export("json", "json")),
+        (
+            "async",
+            "manage_jobs",
+            json!({"action":"start","kind":"export",
+            "arguments":export("async","json"),"explicitUserRequest":true}),
+        ),
+    ];
+    for (_, tool, args) in &requests {
+        let valid = match *tool {
+            "mutate_task" => serde_json::from_value::<MutateArgs>(args.clone()).is_ok(),
+            "batch_mutate" => serde_json::from_value::<BatchArgs>(args.clone()).is_ok(),
+            "request_undo" => serde_json::from_value::<UndoArgs>(args.clone()).is_ok(),
+            "manage_preferences" => serde_json::from_value::<PreferenceArgs>(args.clone()).is_ok(),
+            "manage_saved_query" => serde_json::from_value::<SavedQueryArgs>(args.clone()).is_ok(),
+            "manage_business_data" => {
+                serde_json::from_value::<BusinessDataArgs>(args.clone()).is_ok()
+            }
+            "manage_jobs" => {
+                serde_json::from_value::<JobsArgs>(args.clone()).is_ok()
+                    && serde_json::from_value::<BusinessDataArgs>(args["arguments"].clone()).is_ok()
+            }
+            _ => false,
+        };
+        assert!(valid, "invalid synthetic arguments for {tool}");
+    }
+    requests
+}
+
+#[tokio::test]
+async fn ro1_readonly_denies_side_effects_and_stays_connected() {
+    let (f, credentials, visible) = ro1_fixture("RO1-deny");
+    // Provision a synthetic, existing deletion target without granting write access.
+    let saved = f.root.join("security/saved-queries.json");
+    let definitions = json!({(credentials.client_id.clone()):{
+        "已有筛选":{"filters":{},"projection":["id"]}
+    }});
+    std::fs::write(&saved, serde_json::to_vec(&definitions).unwrap()).unwrap();
+    platform::Descriptor::new(false)
+        .unwrap()
+        .apply(&saved)
+        .unwrap();
+    let observer = ro1_observer(&f);
+    let initial = ro1_database(&observer);
+    let (files, initial_diagnostic_bytes) = ro1_files(&f);
+    let revision = f.security.view().unwrap().revision;
+    let mut c = Connection::open(&f, Some(&credentials)).await;
+    let pid = c.child.id().unwrap();
+    ro1_identity(&mut c, &credentials, revision).await;
+    ro1_known_read(&mut c, visible, revision).await;
+    let prefs = ok(c.call("manage_preferences", json!({"action":"get"})).await);
+    let get_saved = json!({"action":"get","name":"已有筛选"});
+    let original = ok(c.call("manage_saved_query", get_saved.clone()).await);
+    assert!(original["definition"] == definitions[&credentials.client_id]["已有筛选"]);
+    let check = |action: &str| {
+        let database_ok = ro1_database(&observer) == initial;
+        let (observed, diagnostic_bytes) = ro1_files(&f);
+        let files_ok = observed == files;
+        let grant_ok = f.security.view().unwrap().revision == revision;
+        record(
+            "ro1_state",
+            json!({"case":f.case,"action":action,"pid":pid,
+                "initialDiagnosticBytes":initial_diagnostic_bytes,"diagnosticBytes":diagnostic_bytes,
+                "databaseUnchanged":database_ok,"filesUnchanged":files_ok,"grantUnchanged":grant_ok}),
+        );
+        assert!(
+            database_ok && files_ok && grant_ok,
+            "state changed at {action}"
+        );
+    };
+    check("baseline");
+    for (action, tool, args) in ro1_requests(&prefs) {
+        record(
+            "ro1_denial_start",
+            json!({"case":f.case,"action":action,"tool":tool,"pid":pid}),
+        );
+        let body = c.call(tool, args).await;
+        check(action);
+        // The current v1 contract combines missing permission and missing intent
+        // for named searches. Both requests above explicitly supply intent.
+        let code = if tool == "manage_saved_query" {
+            "explicit_intent_required"
+        } else {
+            "forbidden"
+        };
+        assert_eq!(body["error"]["retryable"], false);
+        denied(body, code);
+        c.still_running(pid);
+        ro1_known_read(&mut c, visible, revision).await;
+        check("read_after_denial");
+    }
+    let jobs = ok(c.call("manage_jobs", json!({"action":"list"})).await);
+    assert!(jobs["items"] == json!([]));
+    assert!(ok(c.call("manage_saved_query", get_saved).await) == original);
+    assert!(ok(c.call("manage_preferences", json!({"action":"get"})).await) == prefs);
+    ro1_identity(&mut c, &credentials, revision).await;
+    c.still_running(pid);
+    c.eof().await;
+    check("after_eof");
+}
