@@ -818,7 +818,7 @@ fn ro1_database(db: &rusqlite::Connection) -> (i64, [u8; 32]) {
     ro1_database_with_tasks(db, 3)
 }
 
-fn ro1_database_with_tasks(db: &rusqlite::Connection, tasks: usize) -> (i64, [u8; 32]) {
+fn ro1_database_with_tasks(db: &rusqlite::Connection, tasks: i64) -> (i64, [u8; 32]) {
     let version = db
         .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
         .unwrap();
