@@ -92,8 +92,13 @@ fn fingerprint(
         )
     )
 }
-fn view(j: &Job) -> Value {
-    json!({"requestId":j.request_id,"jobId":j.id,"clientId":j.client,"kind":j.kind,"state":j.state,"createdAt":j.created,"checkpointAt":j.checkpoint,"finishedAt":j.finished,"sourceSnapshotId":j.meta["snapshotId"],"reuseValidationStatus":"requires_current_request_validation","firstPausedAt":j.first_paused,"progress":{"processed":j.rows.len(),"total":j.total},"rounds":j.rounds,"finalRound":if j.state=="completed"{j.rounds.last().map(|r|r.number)}else{None},"errorCode":j.error,"complete":j.state=="completed"})
+fn job_summary(j: &Job, show_counts: bool) -> Value {
+    let progress = if show_counts {
+        json!({"processed":j.rows.len(),"total":j.total})
+    } else {
+        json!({"processed":null,"total":null})
+    };
+    json!({"requestId":j.request_id,"jobId":j.id,"clientId":j.client,"kind":j.kind,"state":j.state,"createdAt":j.created,"checkpointAt":j.checkpoint,"finishedAt":j.finished,"sourceSnapshotId":j.meta["snapshotId"],"reuseValidationStatus":"requires_current_request_validation","firstPausedAt":j.first_paused,"progress":progress,"rounds":j.rounds,"finalRound":if j.state=="completed"{j.rounds.last().map(|r|r.number)}else{None},"errorCode":j.error,"complete":j.state=="completed"})
 }
 fn save(root: &std::path::Path, j: &Job) -> Result<(), McpError> {
     durable::write(root, &j.id, j, MAX_FILE, 64 * 1024 * 1024, 256)
@@ -358,6 +363,8 @@ impl Jobs {
             .state
             .lock()
             .map_err(|_| McpError::new("internal_error"))?;
+        // Counts reveal matches from the original scope, including in cancellation replies.
+        let view = |j: &Job| job_summary(j, j.revision == auth.revision);
         if args.action == "list" {
             return Ok(
                 json!({"items":s.jobs.values().filter(|j|j.client==client && j.finished.is_none_or(|at|now-at<30*86400)).map(view).collect::<Vec<_>>()}),
@@ -536,7 +543,8 @@ impl Jobs {
             .state
             .lock()
             .map_err(|_| McpError::new("internal_error"))?;
-        Ok(json!({"items":s.jobs.values().map(view).collect::<Vec<_>>()}))
+        let items: Vec<_> = s.jobs.values().map(|j| job_summary(j, true)).collect();
+        Ok(json!({"items":items}))
     }
     pub fn local_cancel(&self, id: &str) -> Result<(), McpError> {
         let mut s = self

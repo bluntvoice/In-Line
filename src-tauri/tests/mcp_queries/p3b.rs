@@ -982,6 +982,11 @@ async fn p3b_j_one_read_job_two_waiters_and_owner_isolation_over_original_stdio(
         json!({"jobs":1,"sameJob":true}),
         json!({"jobs":list["items"].as_array().unwrap().len(),"sameJob":list["items"][0]["jobId"]==job}),
     );
+    record(
+        "RO1A/current_progress",
+        json!({"processed":1,"total":1}),
+        list["items"][0]["progress"].clone(),
+    );
     let list = other
         .call("manage_jobs", json!({"action":"list"}), "other_list", "ok")
         .await;
@@ -1111,8 +1116,7 @@ async fn p3b_j_one_read_job_two_waiters_and_owner_isolation_over_original_stdio(
         "authorization_changed",
     )
     .await;
-    // The v1 status view is separate from the result. Measure whether historical
-    // progress remains visible, without writing identifiers or result bodies.
+    // Keep the original observation and require redaction on both status paths.
     let view = ro1c_probe(
         &mut owner,
         "old_job_status",
@@ -1132,6 +1136,20 @@ async fn p3b_j_one_read_job_two_waiters_and_owner_isolation_over_original_stdio(
             "historicalProcessed":view["progress"]["processed"],"historicalTotal":view["progress"]["total"],
             "resultBodyPresent":false})).unwrap();
     }
+    let hidden = json!({"processed":null,"total":null});
+    record("RO1A/stale_get", hidden.clone(), view["progress"].clone());
+    let list = ro1c_probe(
+        &mut owner,
+        "old_job_list",
+        "manage_jobs",
+        json!({"action":"list"}),
+        "ok",
+    )
+    .await;
+    let items = list["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert!(items[0] == view);
+    record("RO1A/stale_list", hidden, items[0]["progress"].clone());
     f.security.pause(true).unwrap();
     ro1c_probe(
         &mut owner,

@@ -23,6 +23,8 @@
 | cancelWaiter | 指定jobId与waiterId，只取消该等待关系 |
 | cancelJob | explicitUserRequest=true，明确取消整个任务，检查点释放资源 |
 
+任务进度按创建任务时的授权修订号核对。当前修订号不一致时，MCP 返回的旧任务摘要仍可查看状态，`progress.processed` 和 `progress.total` 均为 `null`，表示数量不可见。请勿按零条解释。此规则也适用于取消操作返回的摘要。授权修订号为全局值，其他客户端的授权调整也可能使旧进度失效。软件内的本地任务管理仍显示实际进度。
+
 允许kind：query_tasks、query_task_history、query_work_calendar、get_report_summary及export。前四种复用P2的筛选、字段和统计定义；arguments不得带旧cursor/snapshot。后台内部页固定100，结果领取另选每页数量。export使用P4明确指令、reason、原幂等键及受限CSV/JSON规则，必须有有效写权限；不支持后台备份、恢复、事项修改或批次写入。
 
 同客户端、同参数、同有效授权和数据基准才复用在途任务或10分钟内仍有效的完成结果。`explicitRequery=true`始终创建独立任务，受配额限制。跨客户端不共享。普通客户端断开不终止任务；撤销、授权改变或全局暂停到检查点会终止，部分结果不作为最终成功释放。

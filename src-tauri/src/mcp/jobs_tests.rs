@@ -428,6 +428,51 @@ fn private_jobs_dedup_waiter_cancel_result_and_revocation() {
         .code,
         "authorization_changed"
     );
+
+    // A completed job and its already cancelled waiter still return job summaries.
+    let hidden = json!({"processed":null,"total":null});
+    let visible = json!({"processed":1,"total":1});
+    let cancelled = call(
+        &s,
+        &db,
+        &a,
+        json!({"action":"cancelWaiter","jobId":id,"waiterId":start["waiterId"]}),
+    );
+    assert_eq!(cancelled["job"]["progress"], hidden);
+    let completed = call(
+        &s,
+        &db,
+        &a,
+        json!({"action":"cancelJob","jobId":id,"explicitUserRequest":true}),
+    );
+    assert_eq!(completed["state"], "completed");
+    assert_eq!(completed["progress"], hidden);
+
+    // One list can contain both stale and current jobs for the same owner.
+    let fresh = call(
+        &s,
+        &db,
+        &a,
+        json!({"action":"start","kind":"query_tasks","arguments":{}}),
+    );
+    let fresh_id = fresh["job"]["jobId"].as_str().unwrap();
+    assert_ne!(fresh_id, id);
+    assert_eq!(wait(&s, fresh_id).state, "completed");
+    let list = call(&s, &db, &a, json!({"action":"list"}));
+    let items = list["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    let old = items.iter().find(|j| j["jobId"] == id).unwrap();
+    let new = items.iter().find(|j| j["jobId"] == fresh_id).unwrap();
+    assert_eq!(old["progress"], hidden);
+    assert_eq!(new["progress"], json!({"processed":2,"total":2}));
+    let local = s.jobs.local_list().unwrap();
+    let original = local["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["jobId"] == id)
+        .unwrap();
+    assert_eq!(original["progress"], visible);
 }
 #[test]
 fn long_incremental_chain_releases_consumed_cursor_ancestors() {
