@@ -878,6 +878,39 @@ async fn p3b_q_saved_query_and_shared_preference_compensation_over_original_stdi
         json!({"regularRead":true,"fullRead":false,"write":false})
     );
     assert!(caps["scope"] == json!({"departments":["A"],"taskTypes":["T"]}));
+    // The existing compensation audit belongs to this now read-only client.
+    // Exercise the real target without creating a write grant or an approval.
+    let undo = json!({"auditId":compensated["auditId"],"idempotencyKey":"ro1d-readonly-undo",
+        "intent":{"summary":"合成偏好撤销验证","explicitUserRequest":true},"reason":"合成权限测试"});
+    let parsed =
+        serde_json::from_value::<in_line_lib::mcp::write_types::UndoArgs>(undo.clone()).unwrap();
+    assert!(
+        parsed.audit_id > 0
+            && audit_count["audits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["id"] == parsed.audit_id && a["clientId"] == f.owner.client_id)
+    );
+    ro1c_probe(
+        &mut owner,
+        "readonly_existing_audit",
+        "request_undo",
+        undo,
+        "forbidden",
+    )
+    .await;
+    record(
+        "RO1D/undo_preserved",
+        json!(true),
+        json!(
+            f.preferences() == final_state
+                && f.business() == business
+                && f.basis() == basis_before
+                && f.authorization() == reduced
+                && f.db.mcp_audit_state().unwrap()["pending"] == json!([])
+        ),
+    );
     ro1c_probe(
         &mut owner,
         "old_receipt",

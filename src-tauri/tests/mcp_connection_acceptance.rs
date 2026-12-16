@@ -815,6 +815,10 @@ fn ro1_observer(f: &Fixture) -> rusqlite::Connection {
 // Compare the same read-only observer's data_version across calls to catch even
 // a commit that restores the original row counts. Never log database contents.
 fn ro1_database(db: &rusqlite::Connection) -> (i64, [u8; 32]) {
+    ro1_database_with_tasks(db, 3)
+}
+
+fn ro1_database_with_tasks(db: &rusqlite::Connection, tasks: usize) -> (i64, [u8; 32]) {
     let version = db
         .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
         .unwrap();
@@ -834,7 +838,7 @@ fn ro1_database(db: &rusqlite::Connection) -> (i64, [u8; 32]) {
             },
         )
         .unwrap();
-    assert_eq!(counts, [3, 0, 0, 0, 0, 0]);
+    assert_eq!(counts, [tasks, 0, 0, 0, 0, 0]);
     let mut tables = db
         .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
         .unwrap();
@@ -1679,4 +1683,260 @@ async fn ro1c_authenticated_rate_limit() {
     );
     c.eof().await;
     assert!(ro1_database(&observer) == initial && ro1_files(&f).0 == files);
+}
+
+// RO1-04/05: the same rows must be visible under both read grants. Full read
+// changes the available fields, never the department/type intersection.
+#[tokio::test]
+async fn ro1d_read_grants_enforce_scope_parent_and_field_boundaries() {
+    if !ro1c_hosted() {
+        return;
+    }
+    let f = Fixture::new("RO1D-scope");
+    let parent = f.seed("合同复核", "RO-A");
+    let outside = f.seed("乙部门受限父项", "RO-B");
+    let child = |id, title: &str| {
+        f.db.create_subtask(
+            serde_json::from_value(json!({
+                "parentTaskId":id,"title":title,"departments":["RO-A"],"taskType":"T",
+                "contacts":["合成联系人"],"details":"子项正文","internalNotes":"子项备注"
+            }))
+            .unwrap(),
+        )
+        .unwrap()
+        .id
+    };
+    let attached = child(parent, "核对条款");
+    let restricted = child(outside, "补充附件");
+    let excluded = |departments: &[&str], kind: &str| {
+        let task: TaskInput = serde_json::from_value(json!({
+            "title":"合同复核","department":"RO-A","departments":departments,
+            "contact":"合成联系人","contacts":["合成联系人"],"taskType":kind,
+            "details":"限域外正文","internalNotes":"限域外备注","status":"pending",
+            "priority":"normal","workload":"standard","isUrgent":false,
+            "urgentRequester":"","urgentReason":""
+        }))
+        .unwrap();
+        f.db.save_task(task).unwrap().id
+    };
+    let mixed = excluded(&["RO-A", "RO-B"], "T");
+    let wrong_type = excluded(&["RO-A"], "U");
+    let full_read = Permissions {
+        regular_read: true,
+        full_read: true,
+        write: false,
+    };
+    f.security.set_groups(full_read.clone()).unwrap();
+    let ordinary = ro1b_grant(&f, "普通只读", &["RO-A"]);
+    let issued = f
+        .security
+        .grant(Grant {
+            name: "完整只读".into(),
+            permissions: full_read,
+            scope: ro1b_scope(&["RO-A"]),
+        })
+        .unwrap();
+    let complete = Credentials {
+        client_id: issued.client_id,
+        token: issued.token,
+    };
+    assert!(ordinary.client_id != complete.client_id);
+    let revision = f.security.view().unwrap().revision;
+    let observer = ro1_observer(&f);
+    let initial = ro1_database_with_tasks(&observer, 6);
+    let files = ro1_files(&f).0;
+    let fields = [
+        "contacts",
+        "contact",
+        "details",
+        "internalNotes",
+        "urgentRequester",
+        "urgentReason",
+    ];
+    for (full, credentials) in [(false, &ordinary), (true, &complete)] {
+        let mut c = Connection::open(&f, Some(credentials)).await;
+        let pid = c.child.id().unwrap();
+        let caps = ok(c.call("get_capabilities", json!({})).await);
+        assert!(caps["clientId"] == credentials.client_id);
+        assert_eq!(caps["authorizationRevision"], revision);
+        assert_eq!(
+            caps["permissions"],
+            json!({"regularRead":true,"fullRead":full,"write":false})
+        );
+        assert_eq!(caps["scope"], json!(ro1b_scope(&["RO-A"])));
+        let build = in_line_lib::mcp::build_identity::current();
+        assert!(caps["build"] == build && caps["sidecarBuild"] == build);
+
+        let first = ok(c.call("query_tasks", json!({"limit":2})).await);
+        assert!(first["hasMore"] == true && first["nextCursor"].is_string());
+        let last = ok(c
+            .call(
+                "query_tasks",
+                json!({"limit":2,"cursor":first["nextCursor"]}),
+            )
+            .await);
+        assert!(last["hasMore"] == false && last.get("nextCursor") == Some(&Value::Null));
+        assert!(
+            first["meta"]["snapshotId"].is_string()
+                && first["meta"]["snapshotId"] == last["meta"]["snapshotId"]
+        );
+        let mut ids = Vec::new();
+        for (page, offset, count) in [(&first, 0, 2), (&last, 2, 1)] {
+            assert_eq!(page["offset"], offset);
+            assert_eq!(page["total"], 3);
+            assert_eq!(page["meta"]["authorizationRevision"], revision);
+            assert_eq!(page["meta"]["coverage"]["scope"], caps["scope"]);
+            let rows = page["items"].as_array().unwrap();
+            assert_eq!(rows.len(), count);
+            let text = page.to_string();
+            assert!(!text.contains("乙部门受限父项") && !text.contains("限域外"));
+            let omitted = page["redactedFields"].as_array().unwrap();
+            for row in rows {
+                let id = row["id"].as_i64().unwrap();
+                ids.push(id);
+                for field in fields {
+                    assert_eq!(row.get(field).is_some(), full);
+                    assert_eq!(omitted.contains(&json!(field)), !full);
+                }
+                if id == attached {
+                    assert_eq!(row["parentTaskId"], parent);
+                } else {
+                    assert!(row.get("parentTaskId") == Some(&Value::Null));
+                }
+                if full && id == restricted {
+                    assert!(
+                        row["contacts"] == json!(["合成联系人"])
+                            && row["details"] == "子项正文"
+                            && row["internalNotes"] == "子项备注"
+                    );
+                }
+            }
+        }
+        ids.sort_unstable();
+        let mut expected = [parent, attached, restricted];
+        expected.sort_unstable();
+        assert_eq!(ids, expected);
+        record(
+            "ro1d_pages",
+            json!({"case":f.case,"pid":pid,"fullRead":full,
+            "pages":[2,1],"exactIds":true,"excluded":3,"sensitiveFields":fields.len(),
+            "visibleParentLinked":true,"hiddenParentNull":true}),
+        );
+
+        if !full {
+            for field in fields {
+                ro1b_reject(
+                    &mut c,
+                    field,
+                    "query_tasks",
+                    json!({"projection":["id",field]}),
+                    "forbidden",
+                )
+                .await;
+            }
+        }
+        // Hidden and nonexistent parents must have the same public outcome.
+        for (step, id) in [
+            ("hidden_parent", outside),
+            ("absent_parent", wrong_type + 1000),
+        ] {
+            ro1b_reject(
+                &mut c,
+                step,
+                "query_tasks",
+                json!({"filters":{"parentTaskId":id}}),
+                "not_found",
+            )
+            .await;
+        }
+        let history = ok(c
+            .call("query_task_history", json!({"taskId":restricted}))
+            .await);
+        assert!(!history.to_string().contains("乙部门受限父项"));
+        let events = history["items"].as_array().unwrap();
+        assert!(!events.is_empty() && events.iter().all(|e| e["taskId"] == restricted));
+        if full {
+            assert!(events.iter().any(|e| e["kind"] == "log"
+                && e["from"] == "relation"
+                && e["text"].is_null()
+                && e["redactedFields"] == json!(["text"])));
+        } else {
+            assert!(events
+                .iter()
+                .all(|e| e["kind"] != "log" && e["text"].is_null()));
+        }
+        let none = ok(c
+            .call(
+                "query_tasks",
+                json!({"filters":{"ids":[outside,mixed,wrong_type,wrong_type+1000]}}),
+            )
+            .await);
+        assert!(none["items"] == json!([]) && none["total"] == 0);
+        let search = ok(c
+            .call(
+                "query_tasks",
+                json!({"filters":{"text":"子项正文"},"projection":["id"]}),
+            )
+            .await);
+        let mut found: Vec<_> = search["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_i64().unwrap())
+            .collect();
+        found.sort_unstable();
+        assert_eq!(
+            found,
+            if full {
+                vec![attached, restricted]
+            } else {
+                vec![]
+            }
+        );
+        assert_eq!(search["total"], found.len());
+        record(
+            "ro1d_restricted",
+            json!({"case":f.case,"pid":pid,"fullRead":full,
+            "outsideMatches":0,"bodyMatches":found.len(),"relationProtected":true}),
+        );
+
+        let create = ro1_intent(
+            "ro1d-create",
+            json!({"action":"create","task":{
+            "title":"核对事项","departments":["RO-A"],"contacts":["合成联系人"],"taskType":"T"}}),
+        );
+        let backup = ro1_intent("ro1d-backup", json!({"action":"backup"}));
+        assert!(
+            serde_json::from_value::<in_line_lib::mcp::write_types::MutateArgs>(create.clone())
+                .is_ok()
+        );
+        assert!(
+            serde_json::from_value::<in_line_lib::mcp::write_types::BusinessDataArgs>(
+                backup.clone()
+            )
+            .is_ok()
+        );
+        for (step, tool, args) in [
+            ("create", "mutate_task", create),
+            ("backup", "manage_business_data", backup),
+        ] {
+            ro1b_reject(&mut c, step, tool, args, "forbidden").await;
+            assert!(ro1_database_with_tasks(&observer, 6) == initial && ro1_files(&f).0 == files);
+        }
+        let final_caps = ok(c.call("get_capabilities", json!({})).await);
+        assert!(
+            final_caps["clientId"] == credentials.client_id
+                && final_caps["permissions"] == caps["permissions"]
+                && final_caps["authorizationRevision"] == revision
+        );
+        c.still_running(pid);
+        c.eof().await;
+        assert!(ro1_database_with_tasks(&observer, 6) == initial && ro1_files(&f).0 == files);
+        assert_eq!(f.security.view().unwrap().revision, revision);
+        record(
+            "ro1d_preserved",
+            json!({"case":f.case,"pid":pid,"fullRead":full,
+            "databaseUnchanged":true,"filesUnchanged":true,"revision":revision}),
+        );
+    }
 }
