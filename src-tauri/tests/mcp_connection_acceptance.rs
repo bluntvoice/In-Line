@@ -1465,3 +1465,218 @@ async fn ro1_pause_restart_rotation_and_revocation_guard_readonly_pages() {
         json!({"case":f.case,"grantRevisions":4,"business":true,"outputs":true}),
     );
 }
+
+fn ro1c_hosted() -> bool {
+    if std::env::var_os("GITHUB_ACTIONS").is_none() {
+        record("ro1c_not_run", json!({"reason":"hosted_windows_only"}));
+        return false;
+    }
+    for (name, expected) in [
+        ("GITHUB_ACTIONS", "true"),
+        ("RUNNER_ENVIRONMENT", "github-hosted"),
+        ("RUNNER_OS", "Windows"),
+    ] {
+        assert_eq!(std::env::var(name).as_deref(), Ok(expected));
+    }
+    true
+}
+
+fn ro1c_episode(f: &Fixture, expected: &str, successes: u64) {
+    let local = f
+        .security
+        .diagnostics
+        .local("all", chrono::Utc::now().timestamp())
+        .unwrap();
+    assert_eq!(local["storageError"], false);
+    let fault = local["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["tool"] == "query_tasks" && x["code"] == "host_unavailable")
+        .expect("missing query episode");
+    let episode = fault["episodes"].as_array().unwrap().last().unwrap();
+    assert_eq!(episode["state"], expected);
+    assert_eq!(episode["verificationSuccesses"], successes);
+    assert_eq!(episode["resolvedAt"].is_number(), expected == "resolved");
+    record(
+        "ro1c_episode",
+        json!({"case":f.case,"state":expected,"successes":successes}),
+    );
+}
+
+#[tokio::test]
+async fn ro1c_interrupted_transport_and_recovery_window() {
+    use in_line_lib::mcp::contract::McpError;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    use std::time::Instant;
+    if !ro1c_hosted() {
+        return;
+    }
+    let root =
+        std::env::temp_dir().join(format!("inline-p2d-{}", platform::random_secret().unwrap()));
+    std::fs::create_dir_all(root.join("codex")).unwrap();
+    let f = Fixture {
+        case: "RO1C-link",
+        security: Arc::new(Security::open_at(root.join("security")).unwrap()),
+        db: Arc::new(Database::open_at(root.join("synthetic.db")).unwrap()),
+        root,
+    };
+    let visible = f.seed("合同复核", "RO-A");
+    f.seed("补充材料", "RO-B");
+    f.seed("签字复核", "RO-B");
+    let credentials = ro1b_grant(&f, "中断测试", &["RO-A"]);
+    let revision = f.security.view().unwrap().revision;
+    f.security.bind_diagnostic_database((*f.db).clone());
+    let security = f.security.clone();
+    let db = f.db.clone();
+    let mode = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let finished = Arc::new(AtomicBool::new(false));
+    let (fault, count, done) = (mode.clone(), calls.clone(), finished.clone());
+    ipc::start(
+        f.security.clone(),
+        Arc::new(move |creds, tool, args| {
+            count.fetch_add(1, SeqCst);
+            match fault.swap(0, SeqCst) {
+                1 => {
+                    // Exceed the actual 20 s IPC deadline on this private blocking
+                    // worker only. The late response must never satisfy a new call.
+                    assert_eq!(tool, "query_tasks");
+                    let page = service::execute(&security, &db, creds, tool, args)?;
+                    std::thread::sleep(Duration::from_secs(22));
+                    done.store(true, SeqCst);
+                    Ok(page)
+                }
+                2 => Err(McpError::new("incompatible")),
+                3 => Err(McpError::new("host_unavailable")),
+                _ => service::execute(&security, &db, creds, tool, args),
+            }
+        }),
+    )
+    .unwrap();
+    let observer = ro1_observer(&f);
+    let initial = ro1_database(&observer);
+    let files = ro1_files(&f).0;
+    let mut old = Connection::open(&f, Some(&credentials)).await;
+    let old_pid = old.child.id().unwrap();
+    ro1_identity(&mut old, &credentials, revision).await;
+    ro1_known_read(&mut old, visible, revision).await;
+    old.still_running(old_pid);
+    // Only the owned stdio child handle is interrupted, never a PID lookup.
+    tokio::time::timeout(Duration::from_secs(10), old.child.kill())
+        .await
+        .unwrap()
+        .unwrap();
+    let exit = old.child.try_wait().unwrap().unwrap();
+    assert!(!exit.success());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), old.lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+    record(
+        "ro1c_interrupted",
+        json!({"case":f.case,"pid":old_pid,"created":old.created,"stdoutEof":true,"exit":exit.code()}),
+    );
+    let mut c = Connection::open(&f, Some(&credentials)).await;
+    let pid = c.child.id().unwrap();
+    assert_ne!((old_pid, old.created), (pid, c.created));
+    ro1_identity(&mut c, &credentials, revision).await;
+    ro1_known_read(&mut c, visible, revision).await;
+    assert_eq!(calls.load(SeqCst), 4);
+
+    mode.store(1, SeqCst);
+    let started = Instant::now();
+    let timeout = c.call("query_tasks", ro1b_page()).await;
+    let elapsed = started.elapsed();
+    denied(timeout, "host_unavailable");
+    assert!(elapsed >= Duration::from_secs(19));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !finished.load(SeqCst) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(calls.load(SeqCst), 5);
+    record(
+        "ro1c_timeout",
+        json!({"case":f.case,"elapsedMs":elapsed.as_millis(),"dispatches":1,"lateWorkerFinished":true}),
+    );
+    mode.store(2, SeqCst);
+    ro1b_reject(
+        &mut c,
+        "constructed_version_error",
+        "get_capabilities",
+        json!({}),
+        "incompatible",
+    )
+    .await;
+    assert_eq!(calls.load(SeqCst), 6);
+    mode.store(3, SeqCst);
+    let transient = c.call("query_tasks", ro1b_page()).await;
+    let error_id = transient["error"]["errorId"].clone();
+    assert!(error_id.is_string());
+    assert_eq!(transient["error"]["retryable"], false);
+    denied(transient, "host_unavailable");
+    assert_eq!(calls.load(SeqCst), 7);
+    let detail = ok(c.call("get_diagnostic", json!({"errorId":error_id})).await);
+    assert!(detail["errorId"] == error_id && detail["tool"] == "query_tasks");
+    assert_eq!(detail["code"], "host_unavailable");
+    assert_eq!(detail["businessBodyIncluded"], false);
+    assert_eq!(detail["rawLogsAvailableToAi"], false);
+    ro1c_episode(&f, "unresolved", 0);
+    ro1_known_read(&mut c, visible, revision).await;
+    let first = Instant::now();
+    ro1c_episode(&f, "pending", 1);
+    tokio::time::sleep(Duration::from_secs(31)).await;
+    ro1_known_read(&mut c, visible, revision).await;
+    ro1c_episode(&f, "resolved", 2);
+    assert_eq!(calls.load(SeqCst), 10);
+    record(
+        "ro1c_recovered",
+        json!({"case":f.case,"pid":pid,"dispatches":10,
+        "elapsedMs":first.elapsed().as_millis(),"diagnosticBound":true}),
+    );
+    c.still_running(pid);
+    c.eof().await;
+    assert!(ro1_database(&observer) == initial && ro1_files(&f).0 == files);
+}
+
+#[tokio::test]
+async fn ro1c_authenticated_rate_limit() {
+    if !ro1c_hosted() {
+        return;
+    }
+    let (f, creds, visible) = ro1_fixture("RO1C-rate");
+    let revision = f.security.view().unwrap().revision;
+    let observer = ro1_observer(&f);
+    let initial = ro1_database(&observer);
+    let files = ro1_files(&f).0;
+    let mut c = Connection::open(&f, Some(&creds)).await;
+    let pid = c.child.id().unwrap();
+    let start = std::time::Instant::now();
+    ro1_identity(&mut c, &creds, revision).await;
+    for _ in 1..60 {
+        ro1_known_read(&mut c, visible, revision).await;
+    }
+    let limited = c.call("query_tasks", ro1b_page()).await;
+    assert!(start.elapsed() < Duration::from_secs(60));
+    assert_eq!(limited["error"]["retryable"], true);
+    let seconds = limited["error"]["retryAfterSeconds"].as_u64().unwrap();
+    assert_eq!(seconds, 60);
+    denied(limited, "rate_limited");
+    let wait = std::time::Instant::now();
+    tokio::time::sleep(Duration::from_secs(seconds + 1)).await;
+    ro1_known_read(&mut c, visible, revision).await;
+    c.still_running(pid);
+    record(
+        "ro1c_cooldown",
+        json!({"case":f.case,"pid":pid,"accepted":60,"limitedAt":61,
+        "retryAfterSeconds":seconds,"elapsedMs":wait.elapsed().as_millis(),"resumed":true}),
+    );
+    c.eof().await;
+    assert!(ro1_database(&observer) == initial && ro1_files(&f).0 == files);
+}

@@ -188,6 +188,7 @@ impl Wire {
     }
 }
 struct Fixture {
+    security: Arc<Security>,
     root: PathBuf,
     db: Arc<Database>,
     owner: Credentials,
@@ -267,6 +268,7 @@ impl Fixture {
         use std::io::Write;
         writeln!(std::io::stdout().lock(), "P3B_BUILD {}", json!({"fixture":kind,"commit":std::env::var("GITHUB_SHA").unwrap(),"runnerEnvironment":std::env::var("RUNNER_ENVIRONMENT").unwrap(),"runnerOS":std::env::var("RUNNER_OS").unwrap(),"runnerImage":std::env::var("ImageOS").ok(),"runnerImageVersion":std::env::var("ImageVersion").ok(),"sidecarSha256":format!("{:x}",Sha256::digest(binary)),"debug":cfg!(debug_assertions)})).unwrap();
         Some(Self {
+            security,
             root,
             db,
             owner,
@@ -847,6 +849,64 @@ async fn p3b_q_saved_query_and_shared_preference_compensation_over_original_stdi
     );
     // No database/config/artifact cleanup: hosted-runner disposal owns these
     // stores; failed states remain available for diagnosis during this job.
+
+    // RO1C: use the already verified receipt only after both original commits,
+    // compensation and preservation checks. Never restore the old write grant.
+    let basis_before = f.basis();
+    f.security
+        .update_client(
+            &f.owner.client_id,
+            Permissions::default(),
+            Scope {
+                departments: Some(vec!["A".into()]),
+                task_types: Some(vec!["T".into()]),
+            },
+        )
+        .unwrap();
+    let reduced = f.authorization();
+    let caps = ro1c_probe(
+        &mut owner,
+        "receipt_read_only",
+        "get_capabilities",
+        json!({}),
+        "ok",
+    )
+    .await;
+    assert!(caps["clientId"] == f.owner.client_id);
+    assert_eq!(
+        caps["permissions"],
+        json!({"regularRead":true,"fullRead":false,"write":false})
+    );
+    assert!(caps["scope"] == json!({"departments":["A"],"taskTypes":["T"]}));
+    ro1c_probe(
+        &mut owner,
+        "old_receipt",
+        "manage_preferences",
+        first,
+        "forbidden",
+    )
+    .await;
+    let prefs = ro1c_probe(
+        &mut owner,
+        "current_preference",
+        "manage_preferences",
+        json!({"action":"get"}),
+        "ok",
+    )
+    .await;
+    assert!(prefs["preferences"]["week_start_day"] == "monday");
+    assert_eq!(prefs["fieldVersions"]["week_start_day"], version + 2);
+    record(
+        "RO1C/receipt_preserved",
+        json!(true),
+        json!(
+            f.preferences() == final_state
+                && f.business() == business
+                && f.basis() == basis_before
+                && f.authorization() == reduced
+                && reduced != auth
+        ),
+    );
     owner.close().await;
     other.close().await;
 }
@@ -1012,6 +1072,165 @@ async fn p3b_j_one_read_job_two_waiters_and_owner_isolation_over_original_stdio(
         json!({"business":true,"preferencesAuditsReceipts":true,"authorization":true,"basis":true}),
         json!({"business":f.business()==business,"preferencesAuditsReceipts":f.preferences()==prefs,"authorization":f.authorization()==auth,"basis":f.basis()==basis}),
     );
+
+    // RO1C: the original owner has just read this completed job using w2.
+    // Restrict to zero departments without granting a new visible department.
+    let old_result = json!({"action":"result","jobId":job,"waiterId":w2});
+    f.security
+        .update_client(
+            &f.owner.client_id,
+            Permissions::default(),
+            Scope {
+                departments: Some(vec![]),
+                task_types: Some(vec!["T".into()]),
+            },
+        )
+        .unwrap();
+    let current = ro1c_probe(
+        &mut owner,
+        "empty_scope",
+        "query_tasks",
+        json!({"projection":["id"]}),
+        "ok",
+    )
+    .await;
+    assert!(current["items"] == json!([]) && current["total"] == 0);
+    ro1c_probe(
+        &mut owner,
+        "old_job",
+        "manage_jobs",
+        old_result.clone(),
+        "authorization_changed",
+    )
+    .await;
+    ro1c_probe(
+        &mut owner,
+        "old_job_no_waiter",
+        "manage_jobs",
+        json!({"action":"result","jobId":job}),
+        "authorization_changed",
+    )
+    .await;
+    // The v1 status view is separate from the result. Measure whether historical
+    // progress remains visible, without writing identifiers or result bodies.
+    let view = ro1c_probe(
+        &mut owner,
+        "old_job_status",
+        "manage_jobs",
+        json!({"action":"get","jobId":job}),
+        "ok",
+    )
+    .await;
+    assert!(view["jobId"] == job && view["state"] == "completed");
+    assert!(["items", "rows", "arguments", "summary"]
+        .iter()
+        .all(|key| view.get(*key).is_none()));
+    assert!(!view.to_string().contains("p3b-inside"));
+    {
+        use std::io::Write;
+        writeln!(std::io::stdout().lock(),"RO1C_STATUS {}",json!({"currentTotal":current["total"],
+            "historicalProcessed":view["progress"]["processed"],"historicalTotal":view["progress"]["total"],
+            "resultBodyPresent":false})).unwrap();
+    }
+    f.security.pause(true).unwrap();
+    ro1c_probe(
+        &mut owner,
+        "paused_job",
+        "manage_jobs",
+        old_result.clone(),
+        "paused",
+    )
+    .await;
+    f.security.pause(false).unwrap();
+    ro1c_probe(
+        &mut owner,
+        "resumed_job",
+        "manage_jobs",
+        old_result.clone(),
+        "authorization_changed",
+    )
+    .await;
+    let issued = f.security.rotate(&f.owner.client_id).unwrap();
+    assert!(issued.client_id == f.owner.client_id && issued.token != f.owner.token);
+    let rotated = Credentials {
+        client_id: issued.client_id,
+        token: issued.token,
+    };
+    ro1c_probe(
+        &mut owner,
+        "old_token_job",
+        "manage_jobs",
+        old_result.clone(),
+        "unauthenticated",
+    )
+    .await;
+    let read_old = || {
+        service::execute(
+            &f.security,
+            &f.db,
+            &rotated,
+            "manage_jobs",
+            old_result.clone(),
+        )
+    };
+    let after_rotation = read_old().err().expect("stale job released after rotation");
+    f.security.revoke(&rotated.client_id).unwrap();
+    let after_revoke = read_old()
+        .err()
+        .expect("stale job released after revocation");
+    record(
+        "RO1C/rotated_and_revoked_job_L2",
+        json!(["authorization_changed", "revoked"]),
+        json!([after_rotation.code, after_revoke.code]),
+    );
+    ro1c_probe(
+        &mut other,
+        "other_job",
+        "manage_jobs",
+        old_result.clone(),
+        "not_found",
+    )
+    .await;
+    let allowed = ro1c_probe(
+        &mut other,
+        "other_still_visible",
+        "query_tasks",
+        json!({"projection":["id"]}),
+        "ok",
+    )
+    .await;
+    assert!(allowed["items"] == json!([{"id":1}]));
+    record(
+        "RO1C/job_preserved",
+        json!(true),
+        json!(f.business() == business && f.preferences() == prefs && f.basis() == basis),
+    );
     owner.close().await;
     other.close().await;
+}
+
+// After a live grant change the P3-B startup context is stale. Send the original
+// request over the same wire and log only classifications, never opaque handles.
+async fn ro1c_probe(wire: &mut Wire, case: &str, tool: &str, args: Value, expected: &str) -> Value {
+    let reply = wire
+        .request("tools/call", json!({"name":tool,"arguments":args}))
+        .await;
+    let body = &reply["result"]["structuredContent"];
+    let error = expected != "ok";
+    assert!(reply.get("error").is_none() && reply["result"]["isError"] == error);
+    let code = if error {
+        assert!(body["status"] == "error" && body.get("data") == Some(&Value::Null));
+        assert_eq!(body["error"]["retryable"], false);
+        body["error"]["code"].as_str().unwrap()
+    } else {
+        assert!(body["status"] == "ok" && body["data"].is_object());
+        "ok"
+    };
+    let alive = wire.child.try_wait().unwrap().is_none() && created(&wire.child) == wire.created;
+    record(
+        &format!("RO1C/{case}"),
+        json!({"code":expected,"sameProcess":true}),
+        json!({"code":code,"sameProcess":alive}),
+    );
+    body["data"].clone()
 }
