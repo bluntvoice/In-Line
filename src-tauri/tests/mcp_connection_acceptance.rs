@@ -1943,3 +1943,6 @@ async fn ro1d_read_grants_enforce_scope_parent_and_field_boundaries() {
 
 #[path = "mcp_connection/ro2.rs"]
 mod ro2;
+
+#[path = "mcp_connection/ro3.rs"]
+mod ro3;
