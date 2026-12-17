@@ -959,3 +959,137 @@ fn saved_definition_write_requires_effective_write_and_current_scope() {
     let q = call(&s, &db, &b, "query_tasks", def["definition"].clone());
     assert_eq!(q["total"], 0);
 }
+
+#[test]
+fn ro2_expired_and_reopened_service_discard_old_pages() {
+    if std::env::var_os("GITHUB_ACTIONS").is_none() {
+        return;
+    }
+    assert_eq!(
+        std::env::var("RUNNER_ENVIRONMENT").unwrap(),
+        "github-hosted"
+    );
+    assert_eq!(std::env::var("RUNNER_OS").unwrap(), "Windows");
+    // The general query fixture grants writes. This case needs regular read only.
+    let root =
+        std::env::temp_dir().join(format!("inline-p2-{}", platform::random_secret().unwrap()));
+    std::fs::create_dir_all(&root).unwrap();
+    let db = Database::open_at(root.join("inline.db")).unwrap();
+    let security_root = root.join("security");
+    let s = Security::open_at(security_root.clone()).unwrap();
+    let issued = s
+        .grant(Grant {
+            name: "过期后重查".into(),
+            permissions: Permissions::default(),
+            scope: Scope {
+                departments: Some(vec!["A".into()]),
+                task_types: Some(vec!["T".into()]),
+            },
+        })
+        .unwrap();
+    let auth = Credentials {
+        client_id: issued.client_id,
+        token: issued.token,
+    };
+    let a = db.save_task(input("旧清单", "A")).unwrap().id;
+    let b = db.save_task(input("核对附件", "A")).unwrap().id;
+    let base = json!({"projection":["id","title"],"limit":1});
+    let before = s.view().unwrap();
+    assert_eq!(before.clients.len(), 1);
+    let permissions = &before.clients[0].permissions;
+    assert!(permissions.regular_read && !permissions.full_read && !permissions.write);
+    let first = call(&s, &db, &auth, "query_tasks", base.clone());
+    assert_eq!(first["items"][0]["id"], a);
+    assert!(first["nextCursor"].is_string() && first["meta"]["snapshotId"].is_string());
+    drop(s);
+    let s = Security::open_at(security_root).unwrap();
+    let mut stale = base.clone();
+    stale["cursor"] = first["nextCursor"].clone();
+    assert_eq!(
+        err(&s, &db, &auth, "query_tasks", stale.clone()),
+        "cursor_invalid"
+    );
+    stale["snapshot"] = first["meta"]["snapshotId"].clone();
+    assert_eq!(
+        err(&s, &db, &auth, "query_tasks", stale),
+        "snapshot_expired"
+    );
+
+    // Test consumer only. Each attempt starts at zero with no retained items.
+    let read = |latest: bool, expire_attempts: usize| {
+        let mut previous = Value::Null;
+        for attempt in 0..=1 {
+            let page = call(&s, &db, &auth, "query_tasks", base.clone());
+            let id = page["meta"]["snapshotId"].as_str().unwrap();
+            assert!(previous != page["meta"]["snapshotId"]);
+            assert_eq!(page["offset"], 0);
+            assert_eq!(page["total"], 2);
+            assert_eq!(page["items"][0]["id"], a);
+            assert_eq!(page["hasMore"], true);
+            if attempt < expire_attempts {
+                // Age just this in-memory fixture, without changing the system clock.
+                s.queries
+                    .lock()
+                    .unwrap()
+                    .snapshots
+                    .get_mut(id)
+                    .unwrap()
+                    .created = Instant::now() - TTL;
+                if latest && expire_attempts == 1 {
+                    assert_eq!(page["items"][0]["title"], "旧清单");
+                    let mut edit = input("更新清单", "A");
+                    edit.id = Some(a);
+                    db.save_task(edit).unwrap();
+                }
+            }
+            let mut next = base.clone();
+            next["cursor"] = page["nextCursor"].clone();
+            match service::execute(&s, &db, &auth, "query_tasks", next) {
+                Err(e) => {
+                    assert_eq!(e.code, "snapshot_expired");
+                    if !latest || attempt == 1 {
+                        return (attempt + 1, None);
+                    }
+                    previous = page["meta"]["snapshotId"].clone();
+                }
+                Ok(tail) => {
+                    assert!(tail["meta"]["snapshotId"] == page["meta"]["snapshotId"]);
+                    assert!(tail["meta"]["dataVersion"] == page["meta"]["dataVersion"]);
+                    assert_eq!(tail["offset"], 1);
+                    assert_eq!(tail["total"], 2);
+                    assert_eq!(tail["hasMore"], false);
+                    assert_eq!(tail.get("nextCursor"), Some(&Value::Null));
+                    let mut rows = page["items"].as_array().unwrap().clone();
+                    rows.extend_from_slice(tail["items"].as_array().unwrap());
+                    return (attempt + 1, Some(rows));
+                }
+            }
+        }
+        unreachable!("at most one fresh query")
+    };
+    let fixed = read(false, 1);
+    assert_eq!(fixed, (1, None));
+    let repeated = read(true, 2);
+    assert_eq!(repeated, (2, None));
+    let (attempts, rows) = read(true, 1);
+    assert_eq!(attempts, 2);
+    assert_eq!(
+        rows.unwrap(),
+        [
+            json!({"id":a,"title":"更新清单"}),
+            json!({"id":b,"title":"核对附件"}),
+        ]
+    );
+    assert_eq!(s.view().unwrap().revision, before.revision);
+    use std::io::Write;
+    writeln!(
+        std::io::stdout().lock(),
+        "RO2B_EXPIRY {}",
+        json!({
+            "fixedAttempts":fixed.0, "repeatedAttempts":repeated.0, "latestAttempts":attempts,
+            "revision":before.revision, "regularRead":permissions.regular_read,
+            "fullRead":permissions.full_read, "write":permissions.write
+        })
+    )
+    .unwrap();
+}

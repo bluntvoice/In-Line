@@ -556,3 +556,79 @@ async fn ro2_pending_priority_union_and_deadline_boundary() {
         "overdue":5,"both":2,"union":6,"equalExcluded":true,"preserved":true}),
     );
 }
+
+#[tokio::test]
+async fn ro2_tools_list_and_cursor_progress() {
+    if !ro1c_hosted() {
+        return;
+    }
+    let f = Fixture::new("RO2B-progress");
+    let owner = ro1b_grant(&f, "分页核对", &["RO-A"]);
+    let revision = f.security.view().unwrap().revision;
+    let ids = ["复核附件", "确认清单", "补充记录", "归纳进度"].map(|title| f.seed(title, "RO-A"));
+    let observer = ro1_observer(&f);
+    let before = ro1_database_with_tasks(&observer, 4);
+    let files = ro1_files(&f).0;
+    let mut c = Connection::open(&f, Some(&owner)).await;
+    ro1_identity(&mut c, &owner, revision).await;
+
+    // The v1 schema check deliberately excludes natural-language descriptions.
+    let list = c.request("tools/list", json!({})).await;
+    let tools = list["result"]["tools"].as_array().unwrap();
+    let tool = tools.iter().find(|t| t["name"] == "query_tasks").unwrap();
+    let description = tool["description"].as_str().unwrap();
+    for rule in [
+        "hasMore=true",
+        "nextCursor 作为 cursor",
+        "单传 snapshot 重读首页",
+        "meta.complete 不代表读完",
+        "hasMore=false",
+        "唯一事项 ID 数等于 total",
+        "丢弃旧页从头重查一次",
+    ] {
+        assert!(description.contains(rule), "missing paging rule: {rule}");
+    }
+    record(
+        "ro2b_description",
+        json!({"case":f.case,"tools":tools.len(),"descriptionSha256":format!("{:x}",Sha256::digest(description.as_bytes()))}),
+    );
+
+    let base = args(json!({"statuses":["pending"]}), 2);
+    let first = ok(c.call("query_tasks", base.clone()).await);
+    let mut seen = HashSet::new();
+    let offset = accept(&first, &first, &ids, 0, 2, &mut seen).unwrap();
+    assert_eq!(offset, 2);
+    assert_eq!(first["meta"]["authorizationRevision"], revision);
+    assert_eq!(first["meta"]["complete"], true);
+    assert_eq!(first["meta"]["historicalCompleteness"], "unknown");
+    assert!(!first["meta"]["knownGaps"].as_array().unwrap().is_empty());
+    c.eof().await;
+
+    // A new transport with the same identity still talks to the original host.
+    let mut c = Connection::open(&f, Some(&owner)).await;
+    ro1_identity(&mut c, &owner, revision).await;
+    let mut replay_request = base.clone();
+    replay_request["snapshot"] = first["meta"]["snapshotId"].clone();
+    let replay = ok(c.call("query_tasks", replay_request).await);
+    assert!(replay["items"] == first["items"] && replay["offset"] == 0);
+    assert_eq!(
+        accept(&first, &replay, &ids, offset, 2, &mut seen),
+        Err("offset")
+    );
+
+    let mut next = base;
+    next["cursor"] = first["nextCursor"].clone();
+    let last = ok(c.call("query_tasks", next).await);
+    let end = accept(&first, &last, &ids, offset, 2, &mut seen).unwrap();
+    assert_eq!(end, ids.len());
+    c.eof().await;
+    assert!(ro1_database_with_tasks(&observer, 4) == before && ro1_files(&f).0 == files);
+    record(
+        "ro2b_progress",
+        json!({"case":f.case,"total":first["total"],"first":first["items"].as_array().unwrap().len(),
+        "firstComplete":first["meta"]["complete"],"firstMore":first["hasMore"],
+        "history":first["meta"]["historicalCompleteness"],"replayOffset":replay["offset"],
+        "afterReplay":offset,"lastOffset":last["offset"],"lastMore":last["hasMore"],
+        "terminalNull":last["nextCursor"].is_null(),"accepted":end,"preserved":true}),
+    );
+}

@@ -31,7 +31,14 @@ structure=all/topLevel/subtask；archive=all/active/archived，active排除已�
 
 ## 快照分页
 
-首次调用返回meta.snapshotId、dataVersion和nextCursor。后页原条件、projection、时区及limit必须保持一致，带cursor；不透明token绑定客户端/查询/权限修订/内存快照位置，拒绝猜测、篡改、串用或更换参数。可重读原snapshot。报告summary返回的snapshot可直接供同条件list_report_items使用，统计及明细处于同一基准。
+首次查询返回 `meta.snapshotId`、`meta.dataVersion` 和 `nextCursor`。游标绑定客户端、查询、权限修订和内存快照位置。跨页保持同一身份、筛选、投影、时区及页长。报告摘要的快照可供同条件 `list_report_items` 使用。
+
+**如何读完 `query_tasks` 的全部事项**
+
+1. 在 `projection` 中包含 `id`。每页最多 100 项。当 `hasMore=true` 时，将上一页的 `nextCursor` 原样传入下一次请求的 `cursor`。仅传 `snapshot` 会重读该快照的首页。例如总数 163、页长 100 时，首页即使显示 `meta.complete=true`，仍有 63 项未读。
+2. 逐页核对快照、数据版本、授权修订、覆盖范围和 `total`。检查 `offset` 与已收条数连续，按事项 ID 判重。遇到重复页、无进展、游标缺失或循环、总量矛盾时停止，说明已核对的范围，不重复累计。
+3. 仅当 `hasMore=false`、`nextCursor=null`、页序连续且累计唯一事项 ID 数等于 `total`，才能说明当前授权和筛选范围内的事项已收齐。不得据此外推全库或历史齐全。
+4. 快照过期或服务重启后，旧快照可能报 `snapshot_expired`，单独使用失效游标可能报 `cursor_invalid`。仅在确认快照已失效、权限仍有效且用户接受最新结果时，才可在原预算内丢弃旧页，从首页完整重查至多一次。固定时点、权限变化、原因不明或再次失效时停止并说明缺口。不得拼接新旧页。
 
 旧offset首次0或省略可用；offset>0必须附原snapshot，cursor与offset不能混用，offset不再对变化中的生产库分页。这是有意兼容变化。旧客户端须读取新snapshot，否则后页明确invalid_arguments，禁止拼接不同数据基准。
 
@@ -43,7 +50,7 @@ schema11新增mcp_data_basis（UUID/代际/变化序号），既有GUI/领域/�
 
 资源限制：源库≤32MiB；快照及已序列化结果计量合计≤64MiB（实际对象和复制瞬时内存另有开销），单结果≤16MiB/100,000条、单页响应≤7MiB；每客户端≤4/全局≤16个活动快照，cursor≤4096/快照。超过上限报resource_limit，不静默截断。过期及权限修订失效快照在下次新查询清理；同一快照报告明细可重复读取，无需新建。
 
-meta.complete=false披露旧历史覆盖缺口，不将现存记录齐全等同于所有过去行为齐全；knownGaps说明早于事件跟踪的缺口。快照不复用统计缓存，cache.reused=false。P6再补健康、指标溯源和更细数据覆盖验证。
+`meta.complete` 不能判断是否翻到末页，也不能证明历史齐全。请分别核对分页进度、`meta.coverage` 所示的授权范围，以及 `meta.historicalCompleteness` 和 `meta.knownGaps` 所示的历史覆盖情况。历史完整性为 `unknown` 时，应说明可能缺少事件跟踪前的记录。`query_tasks` 快照不复用统计缓存，`meta.cache.reused=false`。
 
 ## 命名查询和语义分析
 

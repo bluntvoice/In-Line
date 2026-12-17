@@ -186,7 +186,7 @@ impl InLineMcp {
             .await
     }
     #[tool(
-        description = "认证后按白名单组合条件检索事项，常规/完整投影及限域强制执行；每页最多100，后续使用原条件和不透明cursor或snapshot。不得将关联推断保存为事实。",
+        description = "认证后按白名单组合条件检索事项，常规/完整投影及限域强制执行。每页最多 100 项，核对全量时请包含 id。hasMore=true 时保持筛选、投影和页长不变，将 nextCursor 作为 cursor 续页。单传 snapshot 重读首页。meta.complete 不代表读完。仅在 hasMore=false、nextCursor=null、页序连续且唯一事项 ID 数等于 total 时确认收齐。快照过期后，仅在权限仍有效且用户接受最新结果时可丢弃旧页从头重查一次。固定时点或再次失效时停止并说明缺口。不得将关联推断保存为事实。",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
