@@ -161,6 +161,54 @@ fn wait_for_exit(child: &mut Child, deadline: Instant) -> io::Result<ExitStatus>
     }
 }
 
+// Snapshot only. Never open a client connection or print the pipe name.
+fn pipe_snapshot(security: &Security) -> &'static str {
+    let Ok(name) = security.pipe_name() else {
+        return "name_error";
+    };
+    let wide: Vec<u16> = std::ffi::OsStr::new(&name)
+        .encode_wide()
+        .chain([0])
+        .collect();
+    if unsafe { WaitNamedPipeW(wide.as_ptr(), 1) } != 0 {
+        return "available";
+    }
+    match io::Error::last_os_error().raw_os_error() {
+        Some(code) if code == ERROR_FILE_NOT_FOUND as i32 => "absent",
+        Some(code) if code == windows_sys::Win32::Foundation::ERROR_SEM_TIMEOUT as i32 => {
+            "wait_timeout"
+        }
+        _ => "probe_error",
+    }
+}
+
+// Never log free-form errors or response data, including unknown codes.
+fn capability_outcome(body: Option<&serde_json::Value>) -> &str {
+    let Some(body) = body else {
+        return "missing_content";
+    };
+    match body["status"].as_str() {
+        Some("ok") => "ok",
+        Some("error") => match body["error"]["code"].as_str() {
+            Some(
+                code @ ("host_unavailable"
+                | "unauthenticated"
+                | "revoked"
+                | "paused"
+                | "forbidden"
+                | "authorization_changed"
+                | "security_unavailable"
+                | "authorization_storage_mismatch"
+                | "storage_redirected"
+                | "incompatible"
+                | "rate_limited"),
+            ) => code,
+            _ => "other_error",
+        },
+        _ => "invalid_status",
+    }
+}
+
 // Same namespace derivation as Security::pipe_name, with an input known to the supervisor.
 fn check_pipe_absent(root: &Path) -> io::Result<()> {
     let key = root.join("security").join("authorization.dpapi");
@@ -330,6 +378,8 @@ async fn run_host_checks(
             .ok_or_else(|| io::Error::other("missing sidecar stdin"))?,
     );
     let client = timed("stdio initialize", 20, ().serve(transport)).await?;
+    let before = host_job.active_processes().ok();
+    let started = Instant::now();
     let result = timed(
         "get_capabilities",
         30,
@@ -338,7 +388,25 @@ async fn run_host_checks(
                 .with_arguments(serde_json::from_value(json!({}))?),
         ),
     )
-    .await?;
+    .await;
+    let elapsed = started.elapsed().as_millis();
+    let after = host_job.active_processes().ok();
+    let sidecar_state = match sidecar.try_wait() {
+        Ok(None) => "running",
+        Ok(Some(_)) => "exited",
+        Err(_) => "probe_error",
+    };
+    let pipe_state = pipe_snapshot(&security);
+    let outcome = match &result {
+        Ok(reply) => capability_outcome(reply.structured_content.as_ref()),
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => "rpc_timeout",
+        Err(_) => "rpc_error",
+    };
+    eprintln!(
+        "mcp_host: capabilities outcome={outcome} elapsed_ms={elapsed} \
+         job_before={before:?} job_after={after:?} sidecar={sidecar_state} pipe={pipe_state}"
+    );
+    let result = result?;
     assert!(
         result.structured_content.as_ref().unwrap()["status"] == "ok",
         "get_capabilities must authorize the isolated client"
