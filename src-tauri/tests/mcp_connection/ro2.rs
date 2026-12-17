@@ -632,3 +632,342 @@ async fn ro2_tools_list_and_cursor_progress() {
         "terminalNull":last["nextCursor"].is_null(),"accepted":end,"preserved":true}),
     );
 }
+
+#[tokio::test]
+async fn ro2_history_same_second_correction_and_requeue() {
+    use in_line_lib::models::{QueueInput, WorkEventInput};
+    if !ro1c_hosted() {
+        return;
+    }
+    let f = Fixture::new("RO2C-history");
+    let id = f.seed("合同补充材料", "RO-A");
+    let at = "2026-12-10T10:12:18+08:00";
+    let work = |sync_status: bool, note: &str| {
+        f.db.record_work_event(WorkEventInput {
+            task_id: id,
+            result_status: "processed".into(),
+            handled_at: at.into(),
+            note: note.into(),
+            sync_status,
+        })
+        .unwrap();
+        f.db.list_work_events(id)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.note == note)
+            .unwrap()
+            .id
+    };
+    let first = work(true, "保密标记甲\n核对材料");
+    f.db.enqueue_task(QueueInput {
+        id,
+        inherit_deadline: false,
+        reason: "继续核对".into(),
+    })
+    .unwrap();
+    let old = work(false, "保密标记乙");
+    f.db.void_work_event(old, true).unwrap();
+    let replacement = work(false, "保密标记丙\n第二行");
+    assert!(first < old && old < replacement);
+    assert!(f.db.get_task(id).unwrap().has_active_queue);
+
+    // Seed a pre-existing correction link and a legacy unlinked log before
+    // granting access. No MCP write action or schema change is involved.
+    {
+        let seed = rusqlite::Connection::open_with_flags(
+            f.root.join("synthetic.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .unwrap();
+        let linked = seed.execute(
+            "UPDATE task_work_events SET correction_of=? WHERE id=? AND task_id=? AND correction_of IS NULL",
+            [old, replacement, id],
+        ).unwrap();
+        assert_eq!(linked, 1);
+        seed.execute(
+            "INSERT INTO task_logs(task_id,log_type,content,created_at,operation_id)
+             VALUES(?,'note','保密标记旧日志：已办理九次',?,NULL)",
+            rusqlite::params![id, at],
+        )
+        .unwrap();
+    }
+    let observer = ro1_observer(&f);
+    let counts: (i64, i64, i64, i64) = observer
+        .query_row(
+            "SELECT count(*),count(voided_at),count(correction_of),sum(instr(note,char(10))>0)
+         FROM task_work_events WHERE task_id=?",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(counts, (3, 1, 1, 2));
+    let owner = ro1b_grant(&f, "时间线核对", &["RO-A"]);
+    let revision = f.security.view().unwrap().revision;
+    let before = ro1_database_with_tasks(&observer, 1);
+    let files = ro1_files(&f).0;
+    let mut c = Connection::open(&f, Some(&owner)).await;
+    ro1_identity(&mut c, &owner, revision).await;
+    let mut req = json!({"taskId":id,"kinds":["work"],"limit":1});
+    let mut snapshot = Value::Null;
+    for (offset, event) in [replacement, first].into_iter().enumerate() {
+        let page = ok(c.call("query_task_history", req.clone()).await);
+        assert!(!page.to_string().contains("保密标记"));
+        assert_eq!(page["total"], 2);
+        assert_eq!(page["offset"], offset);
+        assert_eq!(page["items"].as_array().unwrap().len(), 1);
+        let row = &page["items"][0];
+        assert_eq!(row["kind"], "work");
+        assert_eq!(row["id"], event);
+        assert_eq!(row["taskId"], id);
+        assert_eq!(row["at"], at);
+        assert_eq!(row["from"], "processed");
+        record(
+            "ro2c_work",
+            json!({"case":f.case,"offset":page["offset"],"total":page["total"],
+            "id":row["id"],"correctionOf":row["correctionOf"],"hasMore":page["hasMore"],
+            "history":page["meta"]["historicalCompleteness"],"result":row["from"]}),
+        );
+        assert!(row.get("text").is_none() && row["voidedAt"].is_null());
+        assert_eq!(page["meta"]["authorizationRevision"], revision);
+        assert_eq!(page["meta"]["historicalCompleteness"], "unknown");
+        if offset == 0 {
+            assert_eq!(row["correctionOf"], old);
+            snapshot = page["meta"]["snapshotId"].clone();
+            assert!(
+                snapshot.is_string() && page["hasMore"] == true && page["nextCursor"].is_string()
+            );
+            req["cursor"] = page["nextCursor"].clone();
+        } else {
+            assert!(row["correctionOf"].is_null() && page["meta"]["snapshotId"] == snapshot);
+            assert!(page["hasMore"] == false && page.get("nextCursor") == Some(&Value::Null));
+        }
+    }
+    let mixed = ok(c
+        .call(
+            "query_task_history",
+            json!({"taskId":id,"kinds":["work","queue","log"]}),
+        )
+        .await);
+    let rows = mixed["items"].as_array().unwrap();
+    assert_eq!(mixed["total"], 5);
+    assert_eq!(rows.len(), 5);
+    assert!(mixed["hasMore"] == false && mixed["nextCursor"].is_null());
+    assert!(rows
+        .iter()
+        .all(|r| r["taskId"] == id && r.get("text").is_none() && r["kind"] != "log"));
+    assert!(!mixed.to_string().contains("保密标记"));
+    let work_ids: Vec<_> = rows
+        .iter()
+        .filter(|r| r["kind"] == "work")
+        .map(|r| r["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(work_ids, [replacement, first]);
+    let enqueued: HashSet<_> = rows
+        .iter()
+        .filter(|r| r["phase"] == "enqueued")
+        .map(|r| r["id"].as_i64().unwrap())
+        .collect();
+    let closed: Vec<_> = rows
+        .iter()
+        .filter(|r| r["phase"] == "closed")
+        .map(|r| r["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(enqueued.len(), 2);
+    assert_eq!(closed.len(), 1);
+    assert_eq!(Some(&closed[0]), enqueued.iter().min());
+    ro1b_reject(
+        &mut c,
+        "voided_requires_full",
+        "query_task_history",
+        json!({"taskId":id,"includeVoided":true}),
+        "forbidden",
+    )
+    .await;
+    c.eof().await;
+    assert!(ro1_database_with_tasks(&observer, 1) == before && ro1_files(&f).0 == files);
+    record(
+        "ro2c_history",
+        json!({"case":f.case,"workIds":work_ids,"voidedId":old,
+        "corrects":old,"sameSecond":true,"multiline":counts.3,"enqueued":enqueued.len(),
+        "closed":closed.len(),"mixed":rows.len(),"hiddenText":true,"preserved":true}),
+    );
+}
+
+fn change_request(mode: &str, cursor: &Value) -> Value {
+    let mut req = json!({"mode":mode,"limit":1,"projection":["id","title"]});
+    if !cursor.is_null() {
+        req["cursor"] = cursor.clone();
+    }
+    req
+}
+
+async fn change_page(
+    c: &mut Connection,
+    mode: &str,
+    cursor: &mut Value,
+    full: bool,
+    more: bool,
+) -> Value {
+    let page = ok(c.call("query_changes", change_request(mode, cursor)).await);
+    assert_eq!(page["phase"], if full { "fullSync" } else { "incremental" });
+    assert_eq!(page["fullSyncComplete"], !full || !more);
+    assert_eq!(page["hasMore"], more);
+    assert_eq!(page["meta"]["mode"], mode);
+    assert_eq!(page["meta"]["stateAt"], "page_watermark");
+    assert!(page["meta"]["historyFloor"].is_i64());
+    assert!(!page["meta"]["knownGaps"].as_array().unwrap().is_empty());
+    assert!(!page.to_string().contains("保密标记"));
+    let next = &page["nextCursor"];
+    assert!(next.as_str().is_some_and(|v| !v.is_empty()) && next != &*cursor);
+    *cursor = next.clone();
+    let rows = page["items"].as_array().unwrap();
+    assert!(rows.len() <= 1);
+    let row = rows.first().cloned().unwrap_or(Value::Null);
+    record(
+        "ro2c_page",
+        json!({"case":c.case,"mode":mode,"phase":page["phase"],
+        "complete":page["fullSyncComplete"],"more":page["hasMore"],"count":rows.len(),
+        "kind":row["kind"],"taskId":row["taskId"],"sequence":row["event"]["sequence"],
+        "watermark":page["watermark"],"floor":page["meta"]["historyFloor"],"cursorPresent":true}),
+    );
+    row
+}
+
+#[tokio::test]
+async fn ro2_changes_full_delta_and_scope_exit() {
+    if !ro1c_hosted() {
+        return;
+    }
+    let f = Fixture::new("RO2C-changes");
+    let a = f.seed("核对材料", "RO-A");
+    let b = f.seed("移交事项", "RO-A");
+    let x = f.seed("保密标记未授权", "RO-B");
+    let owner = ro1b_grant(&f, "只读同步", &["RO-A"]);
+    let revision = f.security.view().unwrap().revision;
+    let observer = ro1_observer(&f);
+    let before = ro1_database(&observer);
+    let files = ro1_files(&f).0;
+    let mut c = Connection::open(&f, Some(&owner)).await;
+    ro1_identity(&mut c, &owner, revision).await;
+    let mut modes = [("events", Value::Null), ("current", Value::Null)];
+    let mut interrupted = Value::Null;
+    let item = |id: i64, title: &str| json!({"kind":"current","taskId":id,"currentTask":{"id":id,"title":title}});
+    for (mode, cursor) in &mut modes {
+        assert_eq!(
+            change_page(&mut c, mode, cursor, true, true).await,
+            item(a, "核对材料")
+        );
+        assert_eq!(
+            change_page(&mut c, mode, cursor, true, false).await,
+            item(b, "移交事项")
+        );
+    }
+    assert_eq!(
+        change_page(&mut c, "events", &mut interrupted, true, true).await,
+        item(a, "核对材料")
+    );
+    ro1b_reject(
+        &mut c,
+        "mode_changed",
+        "query_changes",
+        change_request("current", &modes[0].1),
+        "cursor_invalid",
+    )
+    .await;
+    assert!(ro1_database(&observer) == before);
+
+    // Use the domain API as a synthetic desktop user. The independent observer
+    // reads the two committed event sequences before either incremental call.
+    let watermark: i64 = observer
+        .query_row(
+            "SELECT commit_sequence FROM mcp_data_basis WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    f.db.add_log(a, "保密标记第一条".into()).unwrap();
+    f.db.add_log(a, "保密标记第二条".into()).unwrap();
+    f.db.add_log(x, "保密标记范围外变化".into()).unwrap();
+    let mut moved = task("保密标记已移出", "pending", "RO-B");
+    moved.id = Some(b);
+    f.db.save_task(moved).unwrap();
+    let changed = ro1_database(&observer);
+    assert_ne!(before.0, changed.0);
+    let mut stmt = observer.prepare(
+        "SELECT sequence FROM mcp_change_events WHERE sequence>? AND task_id=? AND source='task_logs' AND operation='INSERT' ORDER BY sequence"
+    ).unwrap();
+    let sequences = stmt
+        .query_map([watermark, a], |r| r.get::<_, i64>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(sequences.len(), 2);
+    assert!(sequences[0] < sequences[1]);
+
+    ro1b_reject(
+        &mut c,
+        "scope_changed_mid_sync",
+        "query_changes",
+        change_request("events", &interrupted),
+        "resync_required",
+    )
+    .await;
+    let mut fresh = Value::Null;
+    assert_eq!(
+        change_page(&mut c, "events", &mut fresh, true, false).await,
+        item(a, "核对材料")
+    );
+    for (mode, cursor) in &mut modes {
+        let events = *mode == "events";
+        let expected = if events {
+            &sequences[..]
+        } else {
+            &sequences[1..]
+        };
+        for sequence in expected {
+            let row = change_page(&mut c, mode, cursor, false, true).await;
+            assert_eq!(row["taskId"], a);
+            assert_eq!(row["kind"], if events { "event" } else { "current" });
+            assert_eq!(row["event"]["sequence"], *sequence);
+            assert_eq!(row["event"]["taskId"], a);
+            assert_eq!(row["event"]["source"], "task_logs");
+            assert_eq!(row["stateAt"], "page_watermark");
+            assert_eq!(row["currentTask"], json!({"id":a,"title":"核对材料"}));
+        }
+        assert_eq!(
+            change_page(&mut c, mode, cursor, false, false).await,
+            json!({"kind":"removed","taskId":b})
+        );
+        assert!(change_page(&mut c, mode, cursor, false, false)
+            .await
+            .is_null());
+    }
+    c.eof().await;
+    assert!(ro1_database(&observer) == changed);
+    let mut after = ro1_files(&f).0;
+    let mut bytes = 0usize;
+    let mut leases = 0usize;
+    after.retain(|path, _| {
+        if path.parent() != Some(std::path::Path::new("security/changes")) {
+            return true;
+        }
+        assert!(path.extension().is_some_and(|e| e == "json"));
+        assert!(path
+            .file_stem()
+            .and_then(|v| v.to_str())
+            .is_some_and(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit())));
+        let body = std::fs::read_to_string(f.root.join(path)).unwrap();
+        assert!(!["保密标记", "核对材料", "移交事项"]
+            .iter()
+            .any(|s| body.contains(*s)));
+        bytes += body.len();
+        leases += 1;
+        false
+    });
+    assert!(after == files && leases > 0 && leases <= 16 && bytes <= 1024 * 1024);
+    record(
+        "ro2c_delta",
+        json!({"case":f.case,"a":a,"b":b,"excluded":x,
+        "expectedSequences":sequences,"leases":leases,"leaseBytes":bytes,"preserved":true}),
+    );
+}
