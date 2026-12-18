@@ -1,4 +1,40 @@
-import type { BackupInfo } from "../types";
+import type { BackupInfo,BackupOverview } from "../types";
+
+// A filename describes a source, never whether a backup was successfully created.
+export function backupSource(file:BackupInfo){
+  if(/(?:^|[\\/])mcp-created[\\/][^\\/]+$/i.test(file.path))return "历史 MCP";
+  const kind=/^InLine-backup-\d{8}-\d{6}-(auto|manual|import|before-migration|before-restore)(?:-\d+)?\.db$/.exec(file.name)?.[1];
+  switch(kind){
+    case "auto":return "自动";
+    case "manual":return "手动";
+    case "before-migration":return "迁移前保护";
+    case "before-restore":return "恢复前保护";
+    case "import":return "导入";
+    default:return "来源未知";
+  }
+}
+
+export function backupSize(bytes:number){
+  if(bytes<1024)return bytes+" B";
+  if(bytes<1024**2)return (bytes/1024).toFixed(1)+" KiB";
+  if(bytes<1024**3)return (bytes/1024**2).toFixed(2)+" MiB";
+  return (bytes/1024**3).toFixed(2)+" GiB";
+}
+
+export function backupUsage(scan:BackupOverview){
+  const groups=new Map<string,{count:number;bytes:number}>();
+  let total=scan.otherBytes;
+  for(const file of scan.backups){
+    const source=backupSource(file);
+    const group=groups.get(source)??{count:0,bytes:0};
+    group.count++;
+    group.bytes+=file.size;
+    total+=file.size;
+    groups.set(source,group);
+  }
+  if(scan.otherFiles)groups.set("其他及临时文件",{count:scan.otherFiles,bytes:scan.otherBytes});
+  return {total,groups:[...groups]};
+}
 
 export type BackupFailureStage="import"|"restore";
 

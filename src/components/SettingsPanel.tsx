@@ -2,8 +2,8 @@ import { useEffect,useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { AlertTriangle,CheckCircle2,ChevronRight,Copy,DatabaseBackup,FileInput,FolderOpen,Keyboard,Plug,RefreshCw,RotateCcw,Trash2,X } from "lucide-react";
 import { api } from "../api";
-import type { BackupConflictItem,BackupInfo,BackupMergeResult } from "../types";
-import { backupFailureGuidance,prioritizeBackups } from "../lib/backup-ux";
+import type { BackupConflictItem,BackupInfo,BackupMergeResult,BackupOverview } from "../types";
+import { backupFailureGuidance,backupSize,backupSource,backupUsage,prioritizeBackups } from "../lib/backup-ux";
 import { shortcutFromKeyboardEvent,shortcutUsageHint } from "../lib/global-shortcut";
 import { useContactAssociationEnabled } from "../lib/contact-association-hook";
 import FontSetting from "./FontSetting";
@@ -37,6 +37,8 @@ export default function SettingsPanel({backups,settings,isDatabaseEmpty,onChange
   const [shortcutRecording,setShortcutRecording]=useState(false);
   const [shortcutFeedback,setShortcutFeedback]=useState<{tone:"idle"|"checking"|"success"|"error";message:string}>({tone:"idle",message:"点击输入框，然后直接按下新的组合键"});
   const [visibleBackups,setVisibleBackups]=useState(backups);
+  const [overview,setOverview]=useState<BackupOverview|null>(null);
+  const usage=overview&&backupUsage(overview);
   const [busy,setBusy]=useState("");
   const [mcpDialog,setMcpDialog]=useState<McpDialog>(null);
   const [importConflicts,setImportConflicts]=useState<BackupConflictItem[]>([]);
@@ -52,11 +54,14 @@ export default function SettingsPanel({backups,settings,isDatabaseEmpty,onChange
   useEffect(()=>setVisibleBackups(prioritizeBackups(backups,highlightedBackup)),[backups,highlightedBackup]);
   useEffect(()=>{
     let active=true;
-    const sync=()=>void api.listBackups().then(values=>{if(active)setVisibleBackups(prioritizeBackups(values,highlightedBackup));}).catch(()=>undefined);
+    if(busy)return;
+    const sync=()=>void api.backupOverview().then(scan=>{
+      if(active){setOverview(scan);setVisibleBackups(prioritizeBackups(scan.backups,highlightedBackup));}
+    }).catch(()=>{if(active)setOverview(null);});
     sync();
     const timer=window.setInterval(sync,2500);
     return()=>{active=false;window.clearInterval(timer);};
-  },[highlightedBackup]);
+  },[highlightedBackup,busy]);
   useEffect(()=>{
     if(!mcpDialog&&!importConflicts.length)return;
     const close=(event:KeyboardEvent)=>{if(event.key==="Escape"){setMcpDialog(null);setImportConflicts([]);}};
@@ -65,8 +70,9 @@ export default function SettingsPanel({backups,settings,isDatabaseEmpty,onChange
   },[mcpDialog,importConflicts.length]);
 
   const refreshBackups=async(showMessage=false,pinnedPath=highlightedBackup)=>{
-    const values=await api.listBackups();
-    setVisibleBackups(prioritizeBackups(values,pinnedPath));
+    const scan=await api.backupOverview();
+    setOverview(scan);
+    setVisibleBackups(prioritizeBackups(scan.backups,pinnedPath));
     if(showMessage)notify("备份列表已刷新");
   };
   const manualRefresh=async()=>{
@@ -79,8 +85,9 @@ export default function SettingsPanel({backups,settings,isDatabaseEmpty,onChange
     setBusy("backup");
     try{
       const value=await api.createBackup();
+      if(!value){notify("已取消本次备份");return;}
       notify("备份完成："+value.name);
-      await refreshBackups();
+      await refreshBackups().catch(()=>{setOverview(null);notify("备份已生成，列表刷新失败，请稍后刷新");});
     }catch(error){notify("备份失败："+String(error));}
     finally{setBusy("");}
   };
@@ -203,10 +210,18 @@ export default function SettingsPanel({backups,settings,isDatabaseEmpty,onChange
     <McpSecuritySetting notify={notify} guide={<button className="button secondary" disabled={busy==="mcp"} onClick={()=>void showMcpContent({title:"通用 MCP 接入",summary:"一份适用于 stdio MCP 客户端的接入指令，包含本机程序路径、工具清单和只读权限范围。",scenario:"首次在 Codex 等 AI 客户端接入 In Line，安装路径改变后重新配置，或排查 MCP 启动问题时使用。",usage:"复制后交给目标客户端，按其中的启动命令完成接入。"},api.mcpConnectionGuide)}><Plug size={16}/>通用接入</button>}/>
     <div className="setting-row"><div><strong>数据备份</strong><span>事项、办理记录和软件设置会统一写入本地数据库备份</span></div><button className="button secondary" disabled={busy!==""} onClick={()=>void backup()}><DatabaseBackup size={16}/>{busy==="backup"?"备份中…":"立即备份"}</button></div>
     <div className="backup-list">
-      <div className="backup-list-header"><div><h2>可恢复备份 <span>{visibleBackups.length}</span></h2><small>显示全部备份；可手动清理，仅保留最近 5 个。</small></div><div className="backup-toolbar"><button className="button primary" disabled={busy!==""} onClick={()=>void importAndRestore()}><FileInput size={16}/>{busy==="import"?"正在校验…":"导入并恢复"}</button><button className="button secondary" disabled={busy!==""||visibleBackups.length<=5} onClick={()=>void cleanup()}><Trash2 size={16}/>{busy==="cleanup"?"清理中…":"仅保留最近 5 个"}</button><button className="button secondary" disabled={busy!==""} onClick={()=>void manualRefresh()}><RefreshCw className={busy==="refresh"?"spin":""} size={16}/>{busy==="refresh"?"刷新中…":"刷新列表"}</button><button className="button secondary" onClick={()=>void api.openBackupDirectory().catch(error=>notify("打开备份目录失败："+String(error)))}><FolderOpen size={16}/>备份目录</button></div></div>
+      <div className="backup-list-header"><div><h2>备份文件 <span>{visibleBackups.length}</span></h2><small>恢复前将校验文件。手动清理仅保留最近 5 个。</small></div><div className="backup-toolbar"><button className="button primary" disabled={busy!==""} onClick={()=>void importAndRestore()}><FileInput size={16}/>{busy==="import"?"正在校验…":"导入并恢复"}</button><button className="button secondary" disabled={busy!==""||visibleBackups.length<=5} onClick={()=>void cleanup()}><Trash2 size={16}/>{busy==="cleanup"?"清理中…":"仅保留最近 5 个"}</button><button className="button secondary" disabled={busy!==""} onClick={()=>void manualRefresh()}><RefreshCw className={busy==="refresh"?"spin":""} size={16}/>{busy==="refresh"?"刷新中…":"刷新列表"}</button><button className="button secondary" onClick={()=>void api.openBackupDirectory().catch(error=>notify("打开备份目录失败："+String(error)))}><FolderOpen size={16}/>备份目录</button></div></div>
+      {overview&&usage?<section className="backup-usage" aria-label="备份目录占用">
+        <div><strong title={usage.total+" 字节"}>{overview.incomplete?"已统计":"目录合计"} {backupSize(usage.total)}</strong>
+          <span>{overview.latest?"最近生成成功 · "+backupSource(overview.latest)+" · "+new Date(overview.latest.modifiedAt).toLocaleString("zh-CN"):"暂无可核实的自动或手动备份成功记录"}</span>
+        </div>
+        <ul>{usage.groups.map(([source,group])=><li key={source} title={group.bytes+" 字节"}>{source} {group.count} 份 · {backupSize(group.bytes)}</li>)}</ul>
+        <small>按文件长度统计备份目录和 mcp-created 中的普通文件。来源按名称及目录分类。</small>
+        {overview.incomplete&&<p role="status">扫描不完整，未读取或跳过的项目占用未知。</p>}
+      </section>:<p className="muted">目录占用暂未确认，请稍后刷新。</p>}
       {cleanupFeedback&&<p className={`backup-cleanup-feedback ${cleanupFeedback.error?"error":""}`} role={cleanupFeedback.error?"alert":"status"}>{cleanupFeedback.text}</p>}
       {isDatabaseEmpty&&<div className="backup-empty-guide"><DatabaseBackup size={18}/><div><strong>当前数据库为空</strong><span>选择备份后将自动校验并恢复，恢复前仍会创建安全备份。</span></div></div>}
-      {visibleBackups.map(value=><article key={value.path} className={highlightedBackup===value.path?"latest-import":""}><div><strong>{value.name}{highlightedBackup===value.path&&<em>刚刚导入</em>}</strong><span>{new Date(value.modifiedAt).toLocaleString("zh-CN")} · {(value.size/1024).toFixed(0)} KB</span></div><div className="backup-actions"><button className="button secondary small restore-backup-button" disabled={busy!==""} aria-busy={busy===value.path} onClick={()=>void restore(value)}><RotateCcw className={busy===value.path?"spin":""} size={15}/>{busy===value.path?"恢复中…":"恢复数据"}</button><button className="icon-button danger" disabled={busy!==""} onClick={()=>void remove(value)} title="删除此备份" aria-label={`删除备份 ${value.name}`}><Trash2 size={16}/></button></div></article>)}{!visibleBackups.length&&<p className="muted">暂无备份，可立即备份或使用“导入并恢复”。</p>}
+      {visibleBackups.map(value=><article key={value.path} className={highlightedBackup===value.path?"latest-import":""}><div><strong>{value.name}{highlightedBackup===value.path&&<em>刚刚导入</em>}</strong><span title={value.size+" 字节"}>{backupSource(value)} · {new Date(value.modifiedAt).toLocaleString("zh-CN")} · {backupSize(value.size)}</span></div><div className="backup-actions"><button className="button secondary small restore-backup-button" disabled={busy!==""} aria-busy={busy===value.path} onClick={()=>void restore(value)}><RotateCcw className={busy===value.path?"spin":""} size={15}/>{busy===value.path?"恢复中…":"恢复数据"}</button><button className="icon-button danger" disabled={busy!==""} onClick={()=>void remove(value)} title="删除此备份" aria-label={`删除备份 ${value.name}`}><Trash2 size={16}/></button></div></article>)}{!visibleBackups.length&&overview&&!overview.incomplete&&<p className="muted">暂无备份，可立即备份或使用“导入并恢复”。</p>}
     </div>
     {mcpDialog&&<div className="modal-layer nested-modal" role="presentation" onMouseDown={event=>{if(event.target===event.currentTarget)setMcpDialog(null);}}><section className="mcp-content-dialog" role="dialog" aria-modal="true" aria-labelledby="mcp-dialog-title"><header><div><span>AI MCP 接入</span><h2 id="mcp-dialog-title">{mcpDialog.title}</h2></div><button className="icon-button" onClick={()=>setMcpDialog(null)} aria-label="关闭"><X size={18}/></button></header><div className="mcp-content-body"><dl className="mcp-content-help"><div><dt>简要解释</dt><dd>{mcpDialog.summary}</dd></div><div><dt>适用场景</dt><dd>{mcpDialog.scenario}</dd></div><div><dt>怎么使用</dt><dd>{mcpDialog.usage}</dd></div></dl><textarea readOnly value={mcpDialog.content} aria-label={mcpDialog.title}/></div><footer className="mcp-button-actions"><button className="button secondary" onClick={()=>setMcpDialog(null)}>关闭</button><button className="button primary" onClick={()=>void copyMcpContent()}><Copy size={16}/>复制内容</button></footer></section></div>}
     {importConflicts.length>0&&<div className="modal-layer nested-modal" role="presentation"><section className="import-conflict-dialog" role="dialog" aria-modal="true" aria-labelledby="import-conflict-title"><header><div><span>备份合并完成</span><h2 id="import-conflict-title"><AlertTriangle size={19}/>发现 {importConflicts.length} 项导入冲突</h2></div><button className="icon-button" onClick={()=>setImportConflicts([])} aria-label="关闭"><X size={18}/></button></header><p>这些备份事项与当前数据同名但内容不同，已安全保留并添加“导入冲突”标识。请逐项查看后合并，或在确认无需处理时解除标识。</p><div className="import-conflict-list">{importConflicts.map(item=><button type="button" key={item.taskId} onClick={()=>{setImportConflicts([]);onOpenTask(item.taskId);}}><span><strong>{item.importedTitle}</strong><small>{item.permanentNumber} · 原始标题：{item.sourceTitle}</small></span><ChevronRight size={17}/></button>)}</div><footer><button className="button primary" onClick={()=>setImportConflicts([])}>知道了，稍后处理</button></footer></section></div>}

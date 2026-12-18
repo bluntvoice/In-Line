@@ -3,7 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getVersion } from "@tauri-apps/api/app";
 import { Image } from "@tauri-apps/api/image";
 import { writeImage,writeText } from "@tauri-apps/plugin-clipboard-manager";
-import type { ArchiveTaskInput,ArchiveTaskResult,BackupInfo,BackupMergeResult,BootstrapData,CompleteTaskInput,CompleteTaskResult,CreateSubtaskInput,DeleteTaskInput,DeleteTaskResult,LegalTask,MasterData,MergeTaskInput,MoveDirection,QueueInput,ReorderSubtasksInput,StatisticsDetail,StatisticsResult,SubtaskCompletionState,TaskInput,TaskLog,TaskStatus,TaskUiAction,TaskView,TaskWorkEvent,TicketSnapshot,UpdateCheckResponse,UpdateProgress,WorkCalendarResult } from "./types";
+import type { ArchiveTaskInput,ArchiveTaskResult,BackupInfo,BackupOverview,BackupMergeResult,BootstrapData,CompleteTaskInput,CompleteTaskResult,CreateSubtaskInput,DeleteTaskInput,DeleteTaskResult,LegalTask,MasterData,MergeTaskInput,MoveDirection,QueueInput,ReorderSubtasksInput,StatisticsDetail,StatisticsResult,SubtaskCompletionState,TaskInput,TaskLog,TaskStatus,TaskUiAction,TaskView,TaskWorkEvent,TicketSnapshot,UpdateCheckResponse,UpdateProgress,WorkCalendarResult } from "./types";
 import { renderTicketPng,renderTicketRgba,warmTicketRenderer } from "./lib/ticket-image";
 import type {McpAuditState} from "./lib/mcp-audit";
 import type { ContactPauseRequest, ContactSuggestion } from "./lib/contact-association-form";
@@ -107,7 +107,8 @@ export const api={
   deleteMaster:(kind:"department"|"task_type"|"contact",name:string)=>invoke<MasterData>("delete_master",{kind,name}),
   moveMaster:(kind:"department"|"task_type",name:string,direction:MoveDirection)=>invoke<MasterData>("move_master",{kind,name,direction}),
   listBackups:()=>invoke<BackupInfo[]>("list_backups"),
-  createBackup:()=>invoke<BackupInfo>("create_backup"),
+  backupOverview:()=>invoke<BackupOverview>("backup_overview"),
+  createBackup:()=>invoke<BackupInfo|null>("create_backup"),
   importBackup:(path:string)=>invoke<BackupInfo>("import_backup",{path}),
   openBackupDirectory:()=>invoke<void>("open_backup_directory"),
   mcpConnectionGuide:()=>invoke<string>("mcp_connection_guide"),

@@ -1,4 +1,6 @@
 use crate::models::*;
+mod backup_overview;
+pub(crate) use backup_overview::BackupOverview;
 #[cfg(windows)]
 mod cli;
 mod contact_association;
@@ -118,18 +120,24 @@ impl Database {
                 name.starts_with(&format!("InLine-backup-{date_marker}"))
                     && name.ends_with("-auto.db")
             });
+        let mut automatic = None;
         if !daily_exists {
             let daily = backup_dir.join(Self::backup_name("auto"));
             Self::backup_connection(&connection, &daily)?;
+            automatic = backup_info(&daily).ok();
         }
         Self::prune_backups(&backup_dir, 30)?;
-        Ok(Self {
+        let db = Self {
             backup_dir,
             connection: Arc::new(Mutex::new(Some(connection))),
             existed_at_startup: existed,
             #[cfg(test)]
             fail_mcp_verification: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        })
+        };
+        if let Some(info) = automatic {
+            db.note_backup(&info);
+        }
+        Ok(db)
     }
 
     pub fn open_reporting() -> Result<Self, String> {
@@ -2860,7 +2868,9 @@ impl Database {
             trash: self.list_tasks(TaskView::Trash)?,
             masters: self.masters()?,
             settings: self.settings()?,
-            backups: self.list_backups()?,
+            backups: self
+                .list_backups()
+                .unwrap_or_else(|_| self.backup_overview().backups),
         })
     }
 }
@@ -2939,6 +2949,10 @@ impl Database {
         if path.exists() {
             fs::remove_file(path).map_err(display_error)?;
         }
+        Self::vacuum_into(connection, path)
+    }
+
+    fn vacuum_into(connection: &Connection, path: &Path) -> Result<(), String> {
         let escaped = path.to_string_lossy().replace('\'', "''");
         connection
             .execute_batch(&format!("VACUUM INTO '{}'", escaped))
@@ -2946,13 +2960,21 @@ impl Database {
     }
     pub fn create_backup(&self, label: &str) -> Result<BackupInfo, String> {
         let safe = if label == "manual" { "manual" } else { "auto" };
-        let path = self.unique_backup_path(safe);
-        self.with_conn(|connection| Self::backup_connection(connection, &path))?;
-        backup_info(&path)
+        self.with_conn(|connection| {
+            let path = self.unique_backup_path(safe);
+            // A second writer may have taken this name. Never unlink its backup.
+            Self::vacuum_into(connection, &path)?;
+            let info = backup_info(&path)?;
+            self.note_backup(&info);
+            Ok(info)
+        })
     }
 
     fn unique_backup_path(&self, kind: &str) -> PathBuf {
-        let initial = self.backup_dir.join(Self::backup_name(kind));
+        self.available_backup_path(self.backup_dir.join(Self::backup_name(kind)))
+    }
+
+    fn available_backup_path(&self, initial: PathBuf) -> PathBuf {
         if !initial.exists() {
             return initial;
         }

@@ -38,6 +38,13 @@ export interface DeleteTaskResult{trashedTaskIds:number[];detachedSubtaskIds:num
 export interface TicketSnapshot{task:LegalTask;queueAhead:number}
 export interface MasterData{departments:string[];taskTypes:string[];contacts:string[]}
 export interface BackupInfo{name:string;path:string;size:number;modifiedAt:string}
+export interface BackupOverview{
+  backups:BackupInfo[];
+  otherBytes:number;
+  otherFiles:number;
+  incomplete:boolean;
+  latest:BackupInfo|null;
+}
 export interface BackupCleanupResult{deletedCount:number;failures:{name:string;reason:string}[];backups:BackupInfo[]}
 export interface BackupConflictItem{taskId:number;permanentNumber:string;sourceTitle:string;importedTitle:string}
 export interface BackupMergeResult{addedTasks:number;mergedTasks:number;conflictTasks:number;appliedSettings:number;conflicts:BackupConflictItem[]}

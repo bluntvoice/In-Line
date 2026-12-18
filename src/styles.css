@@ -408,3 +408,11 @@ html[data-ui-font] body,html[data-ui-font] body :not(svg):not(svg *):not([data-s
 @media(max-width:600px){.mcp-client-list li>div{flex-basis:100%}.mcp-content-help>div{grid-template-columns:1fr;gap:3px}}
 .timeline-upgrade-notice{padding:0;border:1px solid #d7e0ea;color:inherit}
 .timeline-upgrade-notice::backdrop{background:#102a5659}
+.backup-usage{margin:0 0 14px;padding:14px 16px;background:#f4f8fd;border:1px solid #d6e4f4;border-radius:12px;color:#526173;font-size:13px}
+.backup-usage>div,.backup-usage ul{display:flex;align-items:center;flex-wrap:wrap;gap:6px 14px}
+.backup-usage>div{justify-content:space-between}
+.backup-usage strong{color:#0b3a82;font-size:16px}
+.backup-usage ul{list-style:none;padding:0;margin:10px 0}
+.backup-usage li{padding:4px 8px;border-radius:6px;background:white;border:1px solid #dce7f4}
+.backup-usage small{font-size:12px}
+.backup-usage p{color:#8c5100;margin:6px 0 0}

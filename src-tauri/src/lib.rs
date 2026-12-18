@@ -705,8 +705,33 @@ fn list_backups(db: State<Database>) -> Result<Vec<BackupInfo>, String> {
     db.list_backups()
 }
 #[tauri::command]
-fn create_backup(db: State<Database>) -> Result<BackupInfo, String> {
-    db.create_backup("manual")
+fn backup_overview(db: State<Database>) -> database::BackupOverview {
+    db.backup_overview()
+}
+#[tauri::command]
+async fn create_backup(app: tauri::AppHandle) -> Result<Option<BackupInfo>, String> {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+    let operation = install_maintenance::admit()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _operation = operation;
+        // Do not block the event loop, or allow tray and settings to race the prompt.
+        static REQUEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _request = REQUEST.try_lock().map_err(|_| "已有手动备份请求，请稍后再试".to_owned())?;
+        let db = app.try_state::<Database>().ok_or("数据库尚未打开")?;
+        db.manual_backup(|last| {
+            let kind = if last.name.contains("-auto") { "自动" } else { "手动" };
+            let time = chrono::DateTime::parse_from_rfc3339(&last.modified_at)
+                .map(|t| t.format("%m 月 %d 日 %H:%M:%S").to_string())
+                .unwrap_or_default();
+            app.dialog()
+                .message(format!("5 分钟内已于 {time} 成功生成一份{kind}备份。\n继续将另存一份，取消将保留现有备份。"))
+                .title("还要再备份一次吗？")
+                .buttons(MessageDialogButtons::OkCancelCustom("继续备份".into(), "取消".into()))
+                .blocking_show()
+        })
+    })
+    .await
+    .map_err(|_| "备份结果未确认，请刷新备份列表后核对".to_owned())?
 }
 #[tauri::command]
 fn import_backup(
@@ -1738,12 +1763,16 @@ pub fn run() {
                     }
                     "floating" => show_floating(app),
                     "backup" => {
-                        let Ok(_operation) = install_maintenance::admit() else {
-                            return;
-                        };
-                        if let Some(db) = app.try_state::<Database>() {
-                            let _ = db.create_backup("manual");
-                        }
+                        let app = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Err(reason) = create_backup(app.clone()).await {
+                                use tauri_plugin_dialog::DialogExt;
+                                app.dialog()
+                                    .message(reason)
+                                    .title("备份未完成")
+                                    .show(|_| {});
+                            }
+                        });
                     }
                     "quit" => quit_when_idle(app),
                     _ => {}
@@ -1843,6 +1872,7 @@ pub fn run() {
             queue_ahead,
             ticket_snapshot,
             list_backups,
+            backup_overview,
             create_backup,
             import_backup,
             open_backup_directory,
