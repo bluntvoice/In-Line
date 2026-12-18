@@ -5,6 +5,8 @@ import { createHash } from 'node:crypto';
 import { constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync,
   readFileSync, statSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
+import { createServer } from 'node:net';
+import { once } from 'node:events';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { preview } from 'vite';
 
@@ -42,10 +44,17 @@ async function waitFor(label, read, timeout=14000) {
   throw Error('timeout '+label);
 }
 const server = await preview({configFile:false, preview:{host:'127.0.0.1',port:1420,strictPort:true}});
+// WebView2 may not publish DevToolsActivePort. Use an ephemeral loopback port
+// and one fresh browser profile for the WebViews belonging to this product.
+const socket=createServer().listen(0,'127.0.0.1');
+await once(socket,'listening');
+const port=socket.address().port;
+await new Promise(ok=>socket.close(ok));
 const app = spawn(exe, [], {stdio:'ignore', windowsHide:true, env:{...env,
   IN_LINE_MCP_TEST_DATA_ROOT:data, IN_LINE_MCP_TEST_SECURITY_ROOT:join(root,'security'),
-  IN_LINE_MCP_TEST_CODEX_HOME:join(root,'codex'), WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:
-    '--remote-debugging-port=0 --remote-debugging-address=127.0.0.1 --force-renderer-accessibility'}});
+  IN_LINE_MCP_TEST_CODEX_HOME:join(root,'codex'), WEBVIEW2_USER_DATA_FOLDER:join(root,'webviews'),
+  WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:'--remote-debugging-port='+port+
+    ' --remote-debugging-address=127.0.0.1 --force-renderer-accessibility'}});
 const watchdog = setTimeout(() => { app.kill(); process.exit(2); }, 235000);
 record('start',{pid:app.pid,info,dist:sha(readFileSync('dist/index.html'))});
 function native(action, choice='') {
@@ -67,17 +76,17 @@ function native(action, choice='') {
 let ws, sequence=0, prompt;
 const pending = new Map();
 async function connect() {
-  const profile = join(data,'webviews','main');
-  const portFile = await waitFor('WebView2 port', () => {
-    if (!existsSync(profile)) return;
-    return [join(profile,'EBWebView','DevToolsActivePort'),join(profile,'DevToolsActivePort')].find(existsSync);
-  },35000);
-  const port = Number(readFileSync(portFile,'utf8').split('\n')[0]);
-  assert.ok(port>0 && port<65536);
+  let previous;
   const target = await waitFor('main renderer',async () => {
-    const pages = await (await fetch('http://127.0.0.1:'+port+'/json/list')).json();
-    return pages.find(p=>p.type==='page' && /^http:\/\/127\.0\.0\.1:1420\/(index\.html)?#\/main/.test(p.url));
-  });
+    const res=await fetch('http://127.0.0.1:'+port+'/json/list',{signal:AbortSignal.timeout(1500)}).catch(()=>null);
+    if(!res?.ok) return;
+    const pages=await res.json();
+    const views=pages.filter(p=>p.type==='page' && /^http:\/\/(127\.0\.0\.1:1420|tauri\.localhost)\//.test(p.url));
+    const routes=views.map(p=>new URL(p.url).hash).sort().join(',');
+    if (previous!==routes) record('views',{routes,count:pages.length});
+    previous=routes;
+    return views.find(p=>new URL(p.url).hash==='#/main');
+  },30000);
   const url = new URL(target.webSocketDebuggerUrl);
   assert.equal(Number(url.port),port);
   assert.ok(['localhost','127.0.0.1'].includes(url.hostname));
