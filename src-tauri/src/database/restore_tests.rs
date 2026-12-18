@@ -816,8 +816,12 @@ fn legacy_restore_migrates_only_the_stage_and_rejects_unsafe_backups() {
             })
             .unwrap();
         staged_files_cleared(&f.target);
+        ro4_evidence(
+            serde_json::json!({"event":"legacy","version":version,"sourceSha256":hash,
+            "target":DATABASE_SCHEMA_VERSION,"first":[1,0,1],"replay":[0,1,0],"unchanged":true}),
+        );
         println!(
-            "F3-07 v{version} -> target v15 repeated restore: digest={hash}, integrity=ok, FK=0"
+            "F3-07 v{version} -> target v{DATABASE_SCHEMA_VERSION} repeated restore: digest={hash}, integrity=ok, FK=0"
         );
         f.finish();
     }
@@ -837,7 +841,7 @@ fn legacy_restore_migrates_only_the_stage_and_rejects_unsafe_backups() {
         )
         .unwrap();
     let generation_before = f.target.with_conn(|c| Ok(generation(c))).unwrap();
-    for path in [corrupt, future] {
+    for (kind, path) in [("corrupt", corrupt), ("future", future)] {
         let hash = digest(&path);
         let error = f
             .target
@@ -852,6 +856,10 @@ fn legacy_restore_migrates_only_the_stage_and_rejects_unsafe_backups() {
         println!(
             "F3-07 rejected {}: {error}; digest={hash}",
             path.file_name().unwrap().to_string_lossy()
+        );
+        ro4_evidence(
+            serde_json::json!({"event":"rejected","kind":kind,"sha256":hash,
+            "businessUnchanged":true,"generationUnchanged":true}),
         );
     }
     assert!(f
@@ -914,5 +922,250 @@ fn failed_restore_rolls_back_owner_history_and_generation_and_preserves_emergenc
         })
         .unwrap();
     println!("F3-06 rollback: {error}; generation={generation_before} source_sha256={source_hash} emergency_sha256={}", digest(backup.path));
+    ro4_evidence(
+        serde_json::json!({"event":"rollback","sourceSha256":source_hash,
+        "generation":generation_before,"recoveryMatchesBefore":true}),
+    );
     f.finish();
+}
+
+// Emit only synthetic file digests, sizes, counts and timings to the hosted CI log.
+fn ro4_evidence(fields: serde_json::Value) {
+    use std::io::Write;
+    writeln!(std::io::stdout().lock(), "RO4_RECOVERY {fields}").unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn ro4_v16_desktop_and_redacted_replay_preserve_recovery_points() {
+    use std::time::Instant;
+    let _clock = TestClock::at("2026-10-02T10:00:00+08:00");
+    let f = Fixture::new();
+    let item = f.source.save_task(sample("合同附件复核")).unwrap();
+    f.source.add_log(item.id, "已完成附件核对".into()).unwrap();
+    f.source.set_association_enabled(false).unwrap();
+    let source_rows = current_business(&f.source);
+    let redacted_target = Database::open_at(f.root.join("redacted/inline.db")).unwrap();
+    for (redacted, target) in [(false, &f.target), (true, &redacted_target)] {
+        let started = Instant::now();
+        let file = if redacted {
+            let path = f.root.join("排除关联学习的副本.db");
+            f.source
+                .with_conn(|c| contact_state::write_mcp_backup(c, &path))
+                .unwrap();
+            backup_info(&path).unwrap()
+        } else {
+            f.source.create_backup("manual").unwrap()
+        };
+        let create_ms = started.elapsed().as_millis();
+        let hash = digest(&file.path);
+        let source =
+            Connection::open_with_flags(&file.path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        integrity(&source, 16);
+        assert_eq!(business(&source), source_rows);
+        let marker: i64 = source
+            .query_row("SELECT COUNT(*) FROM f4_archive_marker", [], |r| r.get(0))
+            .unwrap();
+        let settings: i64 = source
+            .query_row("SELECT COUNT(*) FROM f4_settings", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!((marker, settings), if redacted { (1, 0) } else { (0, 1) });
+        drop(source);
+
+        let ordinary = target.create_backup("manual").unwrap();
+        let ordinary_hash = digest(&ordinary.path);
+        let receipt = target.backup_dir.with_file_name("last-desktop-backup.json");
+        let receipt_hash = digest(&receipt);
+        let imported = target.import_backup(file.path.clone()).unwrap();
+        let mut protected = HashMap::new();
+        for pass in 1..=2 {
+            let before = current_business(target);
+            let old_generation = target.with_conn(|c| Ok(generation(c))).unwrap();
+            let start = Instant::now();
+            let result = counts(target.restore_backup(imported.path.clone()).unwrap());
+            let elapsed = start.elapsed().as_millis();
+            assert_eq!(result, if pass == 1 { (1, 0, 0) } else { (0, 1, 0) });
+            let after = current_business(target);
+            assert_eq!(after[0].len(), 1);
+            assert_eq!(after[6].len(), source_rows[6].len());
+            if pass == 2 {
+                assert_eq!(after, before);
+            }
+            assert_eq!(target.association_enabled().unwrap(), redacted);
+            target
+                .with_conn(|c| {
+                    integrity(c, 16);
+                    assert_eq!(generation(c), old_generation + 1);
+                    Ok(())
+                })
+                .unwrap();
+            let mut snapshots =
+                target.list_backups().unwrap().into_iter().filter(|b| {
+                    b.name.contains("-before-restore") && !protected.contains_key(&b.path)
+                });
+            let snapshot = snapshots.next().unwrap();
+            assert!(snapshots.next().is_none());
+            drop(snapshots);
+            let saved =
+                Connection::open_with_flags(&snapshot.path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .unwrap();
+            integrity(&saved, 16);
+            assert_eq!(business(&saved), before);
+            assert_eq!(generation(&saved), old_generation);
+            drop(saved);
+            let emergency_hash = digest(&snapshot.path);
+            protected.insert(snapshot.path, emergency_hash.clone());
+            for (path, expected) in &protected {
+                assert_eq!(&digest(path), expected);
+            }
+            assert_eq!(digest(&imported.path), hash);
+            assert_eq!(digest(&file.path), hash);
+            assert_eq!(digest(&ordinary.path), ordinary_hash);
+            assert_eq!(digest(&receipt), receipt_hash);
+            staged_files_cleared(target);
+            ro4_evidence(
+                serde_json::json!({"event":"replay","version":16,"redacted":redacted,
+                "pass":pass,"counts":result,"sourceSha256":hash,"bytes":file.size,
+                "backupMs":create_ms,"restoreMs":elapsed,"generationBefore":old_generation,
+                "generationAfter":old_generation+1,"emergencySha256":emergency_hash,
+                "emergencyBytes":snapshot.size,"protected":protected.len(),"receiptUnchanged":true,
+                "marker":marker,"settings":settings,"logs":after[6].len()}),
+            );
+        }
+    }
+    assert_eq!(current_business(&f.source), source_rows);
+}
+
+#[cfg(windows)]
+#[test]
+fn ro4_mixed_retention_reports_candidates_without_cleanup() {
+    use std::time::{Duration, UNIX_EPOCH};
+    let f = Fixture::new();
+    f.source.save_task(sample("备份目录顺序验证")).unwrap();
+    let regular = f.source.create_backup("manual").unwrap();
+    let portable = f.root.join("历史合成副本.db");
+    f.source
+        .with_conn(|c| contact_state::write_mcp_backup(c, &portable))
+        .unwrap();
+    for ordinary in [5usize, 3] {
+        let db = Database::open_at(f.root.join(format!("mix-{ordinary}/inline.db"))).unwrap();
+        let mcp = db.backup_dir.join("mcp-created");
+        fs::create_dir(&mcp).unwrap();
+        let mut files = Vec::new();
+        for i in 0..8 {
+            let (from, to) = if i < ordinary {
+                (
+                    Path::new(&regular.path),
+                    db.backup_dir
+                        .join(format!("InLine-backup-20261001-10000{i}-manual.db")),
+                )
+            } else {
+                (
+                    portable.as_path(),
+                    mcp.join(format!("manual-mcp-{i:064x}.db")),
+                )
+            };
+            fs::copy(from, &to).unwrap();
+            files.push((to, digest(from)));
+        }
+        for ordinary_newer in [true, false] {
+            for (i, (path, _)) in files.iter().enumerate() {
+                let t = if ordinary_newer { 8 - i } else { i + 1 };
+                fs::File::options()
+                    .write(true)
+                    .open(path)
+                    .unwrap()
+                    .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000 + t as u64))
+                    .unwrap();
+            }
+            let listed = db.list_backups().unwrap();
+            let mut expected: Vec<_> = files.iter().map(|(p, _)| p.clone()).collect();
+            if !ordinary_newer {
+                expected.reverse();
+            }
+            assert_eq!(
+                listed
+                    .iter()
+                    .map(|b| PathBuf::from(&b.path))
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            // Mirror only the existing cutoff in cleanup_backups. Never call the deletion API.
+            let candidates: Vec<_> = listed.iter().skip(5).map(|b| b.name.clone()).collect();
+            assert_eq!(candidates.len(), 3);
+            assert!(candidates
+                .iter()
+                .all(|n| n.starts_with("manual-mcp-") == ordinary_newer));
+            for (path, hash) in &files {
+                assert_eq!(&digest(path), hash);
+            }
+            ro4_evidence(
+                serde_json::json!({"event":"mixed","ordinary":ordinary,"historical":8-ordinary,
+                "ordinaryNewer":ordinary_newer,"candidates":candidates,"remaining":db.list_backups().unwrap().len(),
+                "unchanged":true}),
+            );
+        }
+    }
+}
+
+#[test]
+fn ro4_prior_day_and_recent_manual_do_not_suppress_protection() {
+    let f = Fixture::new();
+    let dir = f.root.join("source");
+    f.source.save_task(sample("升级前送审材料")).unwrap();
+    // Model an older schema on an isolated synthetic database, without touching a user's file.
+    f.source
+        .with_conn(|c| {
+            c.execute_batch(
+                "
+        DROP TABLE f4_evidence; DROP TABLE f4_pauses; DROP TABLE f4_task_samples;
+        DROP TABLE f4_name_resets; DROP TABLE f4_seen_epochs; DROP TABLE f4_task_origin;
+        DROP TABLE f4_archive_marker; DROP TABLE f4_settings; DROP TABLE f4_import_identity;
+        UPDATE schema_meta SET version=15;",
+            )
+            .map_err(display_error)
+        })
+        .unwrap();
+    let older = f
+        .source
+        .backup_dir
+        .join("InLine-backup-20251001-120000-auto.db");
+    f.source
+        .with_conn(|c| Database::backup_connection(c, &older))
+        .unwrap();
+    let old_hash = digest(&older);
+    let manual = f.source.create_backup("manual").unwrap();
+    let manual_hash = digest(&manual.path);
+    let rows = current_business(&f.source);
+    drop(f.source);
+    let upgraded = Database::open_root(dir.clone()).unwrap();
+    let backups = upgraded.list_backups().unwrap();
+    assert_eq!(backups.len(), 4);
+    for name in ["-before-migration.db", "-auto.db"] {
+        let matching: Vec<_> = backups
+            .iter()
+            .filter(|b| b.name.ends_with(name) && Path::new(&b.path) != older.as_path())
+            .collect();
+        assert_eq!(matching.len(), 1);
+        let saved =
+            Connection::open_with_flags(&matching[0].path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        let version = if name == "-auto.db" { 16 } else { 15 };
+        integrity(&saved, version);
+        assert_eq!(business(&saved), rows);
+        ro4_evidence(
+            serde_json::json!({"event":"startup","version":version,"kind":name,
+            "sha256":digest(&matching[0].path),"bytes":matching[0].size}),
+        );
+    }
+    assert_eq!(current_business(&upgraded), rows);
+    drop(upgraded);
+    let reopened = Database::open_root(dir).unwrap();
+    assert_eq!(reopened.list_backups().unwrap().len(), 4);
+    assert_eq!(digest(older), old_hash);
+    assert_eq!(digest(manual.path), manual_hash);
+    ro4_evidence(
+        serde_json::json!({"event":"reopen","ordinaryBefore":2,"afterMigration":4,"afterReopen":4,
+        "oldSha256":old_hash,"manualSha256":manual_hash}),
+    );
 }
