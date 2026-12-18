@@ -137,7 +137,7 @@ export const api={
   mcpSetPaused:(paused:boolean)=>invoke<void>("mcp_set_paused",{paused}),
   restoreBackup:(path:string)=>invoke<BackupMergeResult>("restore_backup",{path}),
   deleteBackup:(path:string)=>invoke<void>("delete_backup",{path}),
-  cleanupBackups:()=>invoke<import("./types").BackupCleanupResult>("cleanup_backups"),
+  cleanupBackups:(expected:BackupInfo[])=>invoke<import("./types").BackupCleanupResult>("cleanup_backups",{expected}),
   setSetting:(key:"show_deferred_in_queue"|"week_start_day"|"statistics_rate_mode"|"launch_at_login"|"ui_font_family"|"ui_scale"|"ticket_colors",value:boolean|string)=>invoke<void>("set_setting",{key,value:typeof value==="boolean"?(value?"true":"false"):value}),
   toggleFloating:()=>invoke<boolean>("toggle_floating"),
   getFloatingVisible:()=>invoke<boolean>("get_floating_visible"),

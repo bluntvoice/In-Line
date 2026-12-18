@@ -1,5 +1,7 @@
 # In Line｜排着呢
 
+隔离候选的[手动清理预览](docs/prd/backup-cleanup-and-bundled-font.md)按来源列出保留和删除数量，普通备份将全部清除时给出警告。
+
 隔离开发中的[备份容量与重复提醒](docs/prd/backup-restore.md)适用于设置和系统托盘。手动备份可在 5 分钟内再次确认，自动和安全备份照常生成。
 
 截至 2026-12-02，F1/F2/F3 阶段 4-R2 已限定收口，F4 的 16 项需求已完成实施，按「限定研发验收通过，附 T34 例外」收口。后续限定开发使用 `codex/v050-f1-f2-f3` 上已批准的产品基线 `786395b5352a2f76473198706583887a59bd3d7c`。R1 验收为 34 PASS、1 FAIL（T34）、1 PARTIAL（T36）。正式安装、真实数据迁移、合并和发布仍需独立批准。F4 阶段 4-R2 和原阶段 4-R3 不启动。 [当前基线与待办](docs/prd/contact-department-association.md#阶段-4-r1-限定开发基线批准) [历史基线与原阶段 4 门禁](docs/prd/f1-f2-optimizations.md#阶段-4-r2-限定开发基线批准)

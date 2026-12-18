@@ -3,7 +3,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { AlertTriangle,CheckCircle2,ChevronRight,Copy,DatabaseBackup,FileInput,FolderOpen,Keyboard,Plug,RefreshCw,RotateCcw,Trash2,X } from "lucide-react";
 import { api } from "../api";
 import type { BackupConflictItem,BackupInfo,BackupMergeResult,BackupOverview } from "../types";
-import { backupFailureGuidance,backupSize,backupSource,backupUsage,prioritizeBackups } from "../lib/backup-ux";
+import { backupCleanupMessage,backupFailureGuidance,backupSize,backupSource,backupUsage,prioritizeBackups } from "../lib/backup-ux";
 import { shortcutFromKeyboardEvent,shortcutUsageHint } from "../lib/global-shortcut";
 import { useContactAssociationEnabled } from "../lib/contact-association-hook";
 import FontSetting from "./FontSetting";
@@ -155,9 +155,10 @@ export default function SettingsPanel({backups,settings,isDatabaseEmpty,onChange
     try{
       const values=await api.listBackups();
       setVisibleBackups(prioritizeBackups(values,highlightedBackup));
-      if(values.length<=5){notify("备份不超过 5 个，无需清理");return;}
-      if(!window.confirm(`当前有 ${values.length} 个备份，将按备份时间仅保留最近 5 个，预计删除 ${values.length-5} 个较旧备份（含手动、自动、导入及恢复前备份）。删除后无法恢复；当前事项数据和外部备份原文件不受影响。是否继续？`))return;
-      const result=await api.cleanupBackups();
+      const message=backupCleanupMessage(values);
+      if(!message){notify("备份不超过 5 个，无需清理");return;}
+      if(!window.confirm(message))return;
+      const result=await api.cleanupBackups(values);
       const pinned=result.backups.some(value=>value.path===highlightedBackup)?highlightedBackup:null;
       setHighlightedBackup(pinned);
       setVisibleBackups(prioritizeBackups(result.backups,pinned));

@@ -21,6 +21,32 @@ export function backupSize(bytes:number){
   return (bytes/1024**3).toFixed(2)+" GiB";
 }
 
+// Use list_backups order directly. An imported file may be pinned only in the UI.
+export function backupCleanupMessage(files:BackupInfo[]){
+  if(files.length<=5)return null;
+  const kept=files.slice(0,5).map(backupSource);
+  const removed=files.slice(5).map(backupSource);
+  const describe=(sources:string[])=>{
+    const counts=new Map<string,number>();
+    for(const source of sources)counts.set(source,(counts.get(source)??0)+1);
+    return [...counts].map(([source,count])=>source+" "+count+" 份").join("、");
+  };
+  const ordinary=removed.filter(source=>source!=="历史 MCP").length;
+  const isRegular=(source:string)=>source==="自动"||source==="手动";
+  const lines:string[]=[];
+  if(ordinary>0&&kept.every(source=>source==="历史 MCP")){
+    lines.push("警告：全部 "+ordinary+" 份普通备份都将被删除！",
+      "清理后只剩历史 MCP 备份，不含联系人智能关联的私有学习数据。","");
+  }else if(removed.some(isRegular)&&!kept.some(isRegular)){
+    lines.push("警告：清理后将没有可识别的自动或手动备份。","");
+  }
+  lines.push("当前共 "+files.length+" 份，按文件修改时间保留最近 5 份。",
+    "将保留 5 份："+describe(kept),
+    "预计删除 "+removed.length+" 份："+describe(removed),"",
+    "已删除的备份无法恢复。当前事项数据和外部原文件不受影响。是否继续清理？");
+  return lines.join("\n");
+}
+
 export function backupUsage(scan:BackupOverview){
   const groups=new Map<string,{count:number;bytes:number}>();
   let total=scan.otherBytes;

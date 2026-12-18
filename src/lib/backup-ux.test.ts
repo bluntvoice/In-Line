@@ -1,8 +1,51 @@
 import {describe,expect,it} from "vitest";
 import type {BackupInfo} from "../types";
-import {backupFailureGuidance,backupSize,backupSource,backupUsage,prioritizeBackups} from "./backup-ux";
+import {backupCleanupMessage,backupFailureGuidance,backupSize,backupSource,backupUsage,prioritizeBackups} from "./backup-ux";
 
 const backup=(path:string):BackupInfo=>({name:path,path,size:1,modifiedAt:"2026-09-07T00:00:00Z"});
+
+describe("backup cleanup confirmation",()=>{
+  const regular=(kind:string,i:number)=>backup("InLine-backup-20261218-103000-"+kind+"-"+i+".db");
+  const mcp=Array.from({length:6},(_,i)=>backup("C:\\backups\\mcp-created\\manual-mcp-"+i+".db"));
+  const ordinary=Array.from({length:5},(_,i)=>regular("manual",i+2));
+
+  it("does not request cleanup at or below five files",()=>{
+    for(let count=0;count<=5;count++)expect(backupCleanupMessage(ordinary.slice(0,count))).toBeNull();
+  });
+
+  it("warns only when the ordinary files will all be lost in the four mixed orders",()=>{
+    for(const count of [3,5]){
+      for(const ordinaryFirst of [true,false]){
+        const a=ordinary.slice(0,count),b=mcp.slice(0,8-count);
+        const files=ordinaryFirst?[...a,...b]:[...b,...a];
+        const original=files.slice();
+        const message=backupCleanupMessage(files)!;
+        expect(files).toEqual(original);
+        expect(message).toContain("预计删除 3 份："+(ordinaryFirst?"历史 MCP":"手动")+" 3 份");
+        expect(message.startsWith("警告")).toBe(!ordinaryFirst&&count===3);
+        if(!ordinaryFirst&&count===3){
+          expect(message).toContain("全部 3 份普通备份");
+          expect(message).toContain("不含联系人智能关联的私有学习数据");
+          expect(message).toContain("将保留 5 份：历史 MCP 5 份");
+        }
+      }
+    }
+    expect(backupCleanupMessage(mcp)).not.toContain("警告");
+  });
+
+  it("keeps the backend order for ties and a pinned import and distinguishes protection from ordinary saves",()=>{
+    const imported=regular("import",2);
+    const files=[...mcp.slice(0,2),regular("before-migration",2),regular("before-restore",2),
+      backup("unknown.db"),regular("auto",2),ordinary[0],imported];
+    expect(prioritizeBackups(files,imported.path)[0]).toBe(imported);
+    const message=backupCleanupMessage(files)!;
+    expect(message).toContain("将没有可识别的自动或手动备份");
+    expect(message).not.toContain("只剩历史 MCP");
+    expect(message).toContain("将保留 5 份：历史 MCP 2 份、迁移前保护 1 份、恢复前保护 1 份、来源未知 1 份");
+    expect(message).toContain("预计删除 3 份：自动 1 份、手动 1 份、导入 1 份");
+    expect(message).not.toContain(imported.path);
+  });
+});
 
 describe("backup ux",()=>{
   it("accounts for all visible bytes without counting imports or protected copies as manual",()=>{

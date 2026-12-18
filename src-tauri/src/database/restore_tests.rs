@@ -936,6 +936,179 @@ fn ro4_evidence(fields: serde_json::Value) {
 }
 
 #[cfg(windows)]
+fn ro4_hosted_fault_root() -> Option<Fixture> {
+    if std::env::var_os("GITHUB_ACTIONS").is_none() {
+        return None;
+    }
+    for (key, value) in [
+        ("GITHUB_ACTIONS", "true"),
+        ("RUNNER_ENVIRONMENT", "github-hosted"),
+        ("RUNNER_OS", "Windows"),
+    ] {
+        assert_eq!(std::env::var(key).as_deref(), Ok(value));
+    }
+    Some(Fixture::new())
+}
+
+#[cfg(windows)]
+#[test]
+fn ro4_locked_recovery_input_is_unchanged_and_reusable() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let Some(f) = ro4_hosted_fault_root() else {
+        return;
+    };
+    f.source.save_task(sample("供货合同复核")).unwrap();
+    f.target.save_task(sample("本地付款条件核对")).unwrap();
+    let original = f.source.create_backup("manual").unwrap();
+    let prior = f.target.create_backup("manual").unwrap();
+    let input = f.target.import_backup(original.path.clone()).unwrap();
+    let hash = digest(&original.path);
+    assert_eq!(digest(&input.path), hash);
+    let old_hash = digest(&prior.path);
+    let receipt = f.root.join("target/last-desktop-backup.json");
+    let receipt_hash = digest(&receipt);
+    let before = current_business(&f.target);
+    let basis = f.target.with_conn(|c| Ok(generation(c))).unwrap();
+    let listed = f.target.list_backups().unwrap();
+    let locked = fs::File::options()
+        .read(true)
+        .share_mode(0)
+        .open(&input.path)
+        .unwrap();
+    let denied = fs::File::open(&input.path).unwrap_err();
+    assert_eq!(denied.raw_os_error(), Some(32));
+    let result = f.target.restore_backup(input.path.clone());
+    drop(locked);
+    assert!(result.is_err());
+    assert_eq!(current_business(&f.target), before);
+    assert_eq!(f.target.with_conn(|c| Ok(generation(c))).unwrap(), basis);
+    assert_eq!(f.target.list_backups().unwrap(), listed);
+    assert_eq!(digest(&input.path), hash);
+    assert_eq!(digest(&prior.path), old_hash);
+    assert_eq!(digest(&receipt), receipt_hash);
+    staged_files_cleared(&f.target);
+
+    let retry = counts(f.target.restore_backup(input.path.clone()).unwrap());
+    assert_eq!(retry, (1, 0, 0));
+    f.target
+        .with_conn(|c| {
+            integrity(c, 16);
+            assert_eq!(generation(c), basis + 1);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(current_business(&f.target)[0].len(), 2);
+    assert_eq!(digest(&input.path), hash);
+    assert_eq!(digest(&original.path), hash);
+    assert_eq!(digest(&prior.path), old_hash);
+    assert_eq!(digest(&receipt), receipt_hash);
+    staged_files_cleared(&f.target);
+    ro4_evidence(
+        serde_json::json!({"event":"exclusiveInput","win32":denied.raw_os_error(),
+        "unchanged":true,"generationBefore":basis,"generationAfterRetry":basis+1,
+        "sourceSha256":hash,"priorSha256":old_hash,"retry":retry,"tasks":2}),
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn ro4_unwritable_receipt_keeps_valid_backup_and_stale_preview_aborts() {
+    let Some(f) = ro4_hosted_fault_root() else {
+        return;
+    };
+    let db = &f.target;
+    db.save_task(sample("合成服务协议复核")).unwrap();
+    let before = current_business(db);
+    let old = db.create_backup("manual").unwrap();
+    let prior_hash = digest(&old.path);
+    let dir = f.root.join("target");
+    let receipt = dir.join("last-desktop-backup.json");
+    let original_record = digest(&receipt);
+    // Keep the previous record as a fixture artifact and occupy its destination with
+    // an empty directory. No ACLs, volume settings or real app paths are involved.
+    let prior_record = dir.join("previous-receipt.json");
+    fs::rename(&receipt, &prior_record).unwrap();
+    fs::create_dir(&receipt).unwrap();
+    let saved = db
+        .manual_backup(|_| panic!("unavailable success record"))
+        .unwrap()
+        .unwrap();
+    assert!(receipt.is_dir());
+    assert_eq!(digest(&old.path), prior_hash);
+    assert_eq!(digest(&prior_record), original_record);
+    assert_eq!(db.list_backups().unwrap().len(), 2);
+    assert!(!fs::read_dir(&dir).unwrap().any(|item| item
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .ends_with(".tmp")));
+    let checked =
+        Connection::open_with_flags(&saved.path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    integrity(&checked, 16);
+    assert_eq!(business(&checked), before);
+    drop(checked);
+    let saved_hash = digest(&saved.path);
+    // Remove only the empty test obstruction we just created.
+    fs::remove_dir(&receipt).unwrap();
+    let next = db
+        .manual_backup(|_| panic!("unrecorded backup must not prompt"))
+        .unwrap()
+        .unwrap();
+    let mut prompted = false;
+    assert!(db
+        .manual_backup(|last| {
+            prompted = true;
+            assert_eq!(last.path, next.path);
+            false
+        })
+        .unwrap()
+        .is_none());
+    assert!(prompted);
+    assert_eq!(digest(&saved.path), saved_hash);
+    assert_eq!(current_business(db), before);
+    ro4_evidence(
+        serde_json::json!({"event":"receiptBlocked","priorSha256":prior_hash,
+        "savedSha256":saved_hash,"files":db.list_backups().unwrap().len(),"valid":true,
+        "falsePrompt":false,"promptRestored":prompted,"temporaryFiles":0}),
+    );
+
+    // Exercise the same metadata round trip as the webview without deleting anything.
+    let wire = serde_json::to_vec(&db.list_backups().unwrap()).unwrap();
+    let approved: Vec<BackupInfo> = serde_json::from_slice(&wire).unwrap();
+    assert_eq!(approved.len(), 3);
+    let unchanged = db.cleanup_backups_checked(Some(&approved)).unwrap();
+    assert_eq!(unchanged.deleted_count, 0);
+    assert_eq!(unchanged.backups, approved);
+    for _ in 0..3 {
+        db.create_backup("manual").unwrap();
+    }
+    let preview = db.list_backups().unwrap();
+    assert_eq!(preview.len(), 6);
+    db.create_backup("manual").unwrap();
+    let current = db.list_backups().unwrap();
+    assert_eq!(current.len(), 7);
+    let hashes: Vec<_> = current.iter().map(|b| digest(&b.path)).collect();
+    let mut changed = current.clone();
+    changed[0].size += 1;
+    let mut reordered = current.clone();
+    reordered.swap(0, 6);
+    for stale in [&preview, &changed, &reordered] {
+        let Err(reason) = db.cleanup_backups_checked(Some(stale)) else {
+            panic!("accepted stale list");
+        };
+        assert!(reason.contains("备份列表已变化"));
+        assert_eq!(db.list_backups().unwrap(), current);
+        assert!(current
+            .iter()
+            .zip(&hashes)
+            .all(|(file, hash)| &digest(&file.path) == hash));
+    }
+    assert_eq!(current_business(db), before);
+    ro4_evidence(serde_json::json!({"event":"previewChanged","rejected":3,
+        "before":preview.len(),"current":current.len(),"unchanged":true}));
+}
+
+#[cfg(windows)]
 #[test]
 fn ro4_v16_desktop_and_redacted_replay_preserve_recovery_points() {
     use std::time::Instant;

@@ -3083,8 +3083,21 @@ impl Database {
     }
     // Serialize with backup creation and database writes; this operation never changes SQLite.
     pub fn cleanup_backups(&self) -> Result<BackupCleanupResult, String> {
+        self.cleanup_backups_checked(None)
+    }
+
+    pub(crate) fn cleanup_backups_checked(
+        &self,
+        expected: Option<&[BackupInfo]>,
+    ) -> Result<BackupCleanupResult, String> {
         self.with_conn(|_| {
             let candidates = self.list_backups()?;
+            // The UI snapshot is a precondition only. Always use the local list for deletion.
+            if expected.is_some_and(|preview| preview != candidates.as_slice()) {
+                return Err(
+                    "确认期间备份列表已变化，未删除任何文件。请核对最新列表后重试。".into(),
+                );
+            }
             let mut deleted_count = 0;
             let mut failures = Vec::new();
             for backup in candidates.into_iter().skip(5) {

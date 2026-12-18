@@ -451,7 +451,7 @@ pub struct MasterData {
     pub contacts: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct BackupInfo {
     pub name: String,

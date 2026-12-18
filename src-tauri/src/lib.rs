@@ -1157,8 +1157,9 @@ fn delete_backup(app: tauri::AppHandle, db: State<Database>, path: String) -> Re
 fn cleanup_backups(
     app: tauri::AppHandle,
     db: State<Database>,
+    expected: Vec<BackupInfo>,
 ) -> Result<BackupCleanupResult, String> {
-    let result = db.cleanup_backups()?;
+    let result = db.cleanup_backups_checked(Some(&expected))?;
     emit_change(&app)?;
     Ok(result)
 }
