@@ -228,6 +228,10 @@ impl Fixture {
     fn new(case: &'static str) -> Self {
         let root =
             std::env::temp_dir().join(format!("inline-p2d-{}", platform::random_secret().unwrap()));
+        Self::at_root(case, root)
+    }
+
+    fn at_root(case: &'static str, root: PathBuf) -> Self {
         std::fs::create_dir_all(root.join("codex")).unwrap();
         let security = Arc::new(Security::open_at(root.join("security")).unwrap());
         let db = Arc::new(Database::open_at(root.join("synthetic.db")).unwrap());
@@ -1946,3 +1950,6 @@ mod ro2;
 
 #[path = "mcp_connection/ro3.rs"]
 mod ro3;
+
+#[path = "mcp_connection/ro4.rs"]
+mod ro4;
