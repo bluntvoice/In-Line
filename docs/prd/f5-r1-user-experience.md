@@ -1,5 +1,7 @@
 # In Line v0.5.0 F5-R1 用户体验修复 PRD
 
+只读 MCP 阶段 4 隔离候选补充。主窗口和详情的永久删除、批量永久删除、清空回收站、删除普通处理备注与删除办理记录均等待应用内明确确认。取消、关闭或弹窗异常均停止。保留首条有效办理记录的影响提示与原作废、历史展示规则。
+
 2026-12-04（北京时间）。本专项覆盖 R1-A 至 R1-E，按阶段在 `codex/v050-f1-f2-f3` 验收。工作输入是 F5 产品提交 `1fce0801086753ba01a8c2fed2da79c42a0d9f45`，tree `70df8bb9d5def4ff714ca01d9d75437315b50087`。当前限定开发基线是 F4 `786395b5352a2f76473198706583887a59bd3d7c`，tree `568fc0a80012af6cafadb70b8d764a49ee9ef0fb`。版本为 v0.5.0，数据库 schema v16，MCP v1 共 16 项工具。 [F2 PRD](f1-f2-optimizations.md#f2-事项时间线与-v15-迁移) [F4 限定开发基线](contact-department-association.md#阶段-4-r1-限定开发基线批准) [F5 PRD](installer-safe-shutdown.md) [开发构建](release-testing.md)
 
 ## R1-A 安装器

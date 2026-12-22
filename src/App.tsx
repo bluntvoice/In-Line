@@ -1,6 +1,7 @@
 import { useEffect,useLayoutEffect,useMemo,useState } from "react";
 import { Archive,ArrowDown,ArrowUp,BarChart3,BookOpen,CalendarDays,ClockAlert,Copy,Inbox,Info,PauseCircle,Plus,RotateCcw,Search,Settings,Trash2,X } from "lucide-react";
 import { api } from "./api";
+import { confirmAction } from "./lib/confirm-action";
 import {listen} from "@tauri-apps/api/event";
 import {checkInstallerMaintenance} from "./lib/installer-maintenance";
 import {operationNotice} from "./lib/mcp-maintenance";
@@ -224,7 +225,7 @@ export default function App(){
     if(type==="delete")await api.deleteTask(task.id);
     if(type==="restore")await api.restoreTask(task.id);
     if(type==="permanentDelete"){
-      if(!window.confirm(`永久删除“${task.title}”？事项及其全部办理记录将不可恢复。`))return;
+      if(!await confirmAction(`永久删除“${task.title}”？事项及其全部办理记录将不可恢复。`,"永久删除"))return;
       await api.permanentlyDeleteTasks([task.id]);
       setSelectedTrashIds(current=>current.filter(id=>id!==task.id));
       toast("事项已永久删除");return;
@@ -233,12 +234,12 @@ export default function App(){
   };
   const permanentlyDeleteSelected=async()=>{
     if(!selectedTrashIds.length)return;
-    if(!window.confirm(`永久删除选中的 ${selectedTrashIds.length} 项？事项及其全部办理记录将不可恢复。`))return;
+    if(!await confirmAction(`永久删除选中的 ${selectedTrashIds.length} 项？事项及其全部办理记录将不可恢复。`,"永久删除"))return;
     const count=await api.permanentlyDeleteTasks(selectedTrashIds);setSelectedTrashIds([]);setSelected(null);toast(`已永久删除 ${count} 项`);
   };
   const emptyTrash=async()=>{
     if(!data?.trash.length)return;
-    if(!window.confirm(`清空回收站中的 ${data.trash.length} 项？全部事项及办理记录将不可恢复。`))return;
+    if(!await confirmAction(`清空回收站中的 ${data.trash.length} 项？全部事项及办理记录将不可恢复。`,"清空回收站"))return;
     const count=await api.emptyTrash();setSelectedTrashIds([]);setSelected(null);toast(`回收站已清空，共永久删除 ${count} 项`);
   };
   const context=(task:LegalTask,x:number,y:number)=>{const detailView=taskDetailView(task);setColumnMenu(null);setMenu({task,view:detailView==="deferred"?"queue":detailView,x,y});};

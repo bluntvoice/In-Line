@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState, type FormEvent, type KeyboardEvent } from
 import { AlertTriangle, Check, X } from "lucide-react";
 import type { LegalTask, MasterData, Priority, TaskInput, TaskStatus, Workload } from "../types";
 import { api } from "../api";
+import { confirmAction } from "../lib/confirm-action";
 import { dateOnly, isDeferredStatus } from "../lib/task-utils";
 import { scheduleConfirmation,validatePlannedDate } from "../lib/scheduling";
 import { useContactAssociationForm } from "../lib/contact-association-hook";
@@ -118,7 +119,7 @@ export default function TaskForm({ task, masters, commonDepartments, commonConta
     const planError=validatePlannedDate(effectiveForm,task);
     if(planError){setError(planError);return;}
     const confirmation=task?scheduleConfirmation(task,effectiveForm,dateOnly(),forcePlan):null;
-    if(confirmation&&!window.confirm(confirmation))return;
+    if(confirmation&&!await confirmAction(confirmation,"保存新计划"))return;
     const selection = association.beginSave();
     if (!selection) return;
     const submitted = {

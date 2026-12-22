@@ -2,6 +2,7 @@ import { useEffect,useLayoutEffect,useRef,useState } from "react";
 import { AlertTriangle,ArrowDown,ArrowUp,Check,CheckCircle2,Edit3,GitMerge,GripVertical,ListPlus,MoreHorizontal,Pencil,PlayCircle,Plus,RotateCcw,ShieldCheck,Trash2,X } from "lucide-react";
 import type { LegalTask,TaskLog,TaskView,TaskWorkEvent } from "../types";
 import { api } from "../api";
+import { confirmAction } from "../lib/confirm-action";
 import { displayTicket,formatDateTime,formatDeadline,isOverdue,PRIORITY_LABELS,WORKLOAD_LABELS } from "../lib/task-utils";
 import { moveById,reorderById } from "../lib/subtask-ui";
 import { taskTimelineEntries } from "../lib/task-timeline";
@@ -95,8 +96,8 @@ export default function TaskDetail({task,view,mergeCandidates,relationRefreshKey
     }
   };
   const saveLog=async()=>{if(editingLog===null||!editingContent.trim())return;await api.updateLog(editingLog,editingContent);setEditingLog(null);setEditingContent("");await refresh();};
-  const removeLog=async(id:number)=>{if(!window.confirm("删除这条普通处理备注？"))return;await api.deleteLog(id);await refresh();};
-  const removeEvent=async(event:TaskWorkEvent)=>{const impact=event.isFirstValid?`${historyWarning}\n\n`:"";if(!window.confirm(`${impact}删除这条办理记录？删除后将不再计入处理轮次和统计，但不会自动回退事项当前状态。`))return;await api.voidWorkEvent(event.id,event.isFirstValid);notify("办理记录已删除，事项当前状态未改变");await refresh();onChanged();};
+  const removeLog=async(id:number)=>{if(!await confirmAction("删除这条普通处理备注？","删除备注"))return;await api.deleteLog(id);await refresh();};
+  const removeEvent=async(event:TaskWorkEvent)=>{const impact=event.isFirstValid?`${historyWarning}\n\n`:"";if(!await confirmAction(`${impact}删除这条办理记录？删除后将不再计入处理轮次和统计，但不会自动回退事项当前状态。`,"删除办理记录"))return;await api.voidWorkEvent(event.id,event.isFirstValid);notify("办理记录已删除，事项当前状态未改变");await refresh();onChanged();};
   const process=async()=>{await api.processRound(task.id);notify("已记录本轮处理，事项已进入暂缓队列");onChanged();};
   const complete=async()=>{try{await onCompleteTask(task);}catch(error){notify("完成失败："+(error instanceof Error?error.message:String(error)));}};
   const changeParent=async(value:string)=>{
@@ -133,9 +134,9 @@ export default function TaskDetail({task,view,mergeCandidates,relationRefreshKey
   };
   return <aside className="detail-panel">
     <header><div><TicketNumber task={task}/><h2><button type="button" className="detail-title-copy" onClick={()=>void copyTitle()} title="点击复制事项标题" aria-label={`复制事项标题：${task.title}`}>{task.title}</button></h2></div><button className="icon-button" onClick={onClose} aria-label="关闭"><X size={18}/></button></header>
-    {task.isImportConflict&&<div className="import-conflict-banner"><AlertTriangle size={18}/><div><strong>导入冲突待复核</strong><span>此事项由备份导入，存在同名但内容不同的当前事项。可以使用“合并”处理重复数据；如果两项都应保留，请在核对后解除标识。</span></div><button className="button secondary small" onClick={async()=>{if(!window.confirm("确认此事项与当前同名事项无需合并，并解除“导入冲突”标识？"))return;await api.resolveImportConflict(task.id);notify("导入冲突标识已解除");onChanged();}}><ShieldCheck size={15}/>已复核</button></div>}
+    {task.isImportConflict&&<div className="import-conflict-banner"><AlertTriangle size={18}/><div><strong>导入冲突待复核</strong><span>此事项由备份导入，存在同名但内容不同的当前事项。可以使用“合并”处理重复数据；如果两项都应保留，请在核对后解除标识。</span></div><button className="button secondary small" onClick={async()=>{if(!await confirmAction("确认此事项与当前同名事项无需合并，并解除“导入冲突”标识？","解除标识"))return;await api.resolveImportConflict(task.id);notify("导入冲突标识已解除");onChanged();}}><ShieldCheck size={15}/>已复核</button></div>}
     <div className="detail-actions">
-      {view==="trash"?<><button className="button primary" onClick={async()=>{await api.restoreTask(task.id);notify("事项已恢复并加入今日队列");onChanged();}}><RotateCcw size={16}/>恢复</button><button className="button secondary danger" onClick={async()=>{if(!window.confirm(`永久删除“${task.title}”？事项及其全部办理记录将不可恢复。`))return;await api.permanentlyDeleteTasks([task.id]);notify("事项已永久删除");onChanged();}}><Trash2 size={16}/>永久删除</button></>:<>
+      {view==="trash"?<><button className="button primary" onClick={async()=>{await api.restoreTask(task.id);notify("事项已恢复并加入今日队列");onChanged();}}><RotateCcw size={16}/>恢复</button><button className="button secondary danger" onClick={async()=>{if(!await confirmAction(`永久删除“${task.title}”？事项及其全部办理记录将不可恢复。`,"永久删除"))return;await api.permanentlyDeleteTasks([task.id]);notify("事项已永久删除");onChanged();}}><Trash2 size={16}/>永久删除</button></>:<>
         <button className="button secondary" onClick={onEdit}><Edit3 size={16}/>编辑</button><button className="button secondary" onClick={()=>setMergeDialog(true)}><GitMerge size={16}/>合并</button>
         {terminal?<button className="button primary" onClick={()=>setQueueDialog("reopen")}><RotateCcw size={16}/>重新开启并加入今日队列</button>:<>
           {canWork&&<button className="button secondary" onClick={()=>void process()}><PlayCircle size={16}/>本轮已处理</button>}

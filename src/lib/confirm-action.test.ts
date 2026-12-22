@@ -1,4 +1,5 @@
 import {afterEach,describe,expect,it,vi} from "vitest";
+import {readFileSync} from "node:fs";
 import {confirmAction} from "./confirm-action";
 
 function harness(){
@@ -14,6 +15,17 @@ function harness(){
 afterEach(()=>vi.unstubAllGlobals());
 
 describe("in-app confirmation",()=>{
+  it.each([
+    ["App.tsx",3],
+    ["components/SettingsPanel.tsx",4],
+    ["components/TaskDetail.tsx",4],
+    ["components/TaskForm.tsx",1]
+  ] as const)("guards each sensitive action in %s with an awaited decision",(file,count)=>{
+    const source=readFileSync("src/"+file,"utf8");
+    expect(source).not.toMatch(/window\s*\.\s*confirm\s*\(/);
+    expect(source.match(/\bconfirmAction\s*\(/g)).toHaveLength(count);
+    expect(source.match(/!\s*await\s+confirmAction\s*\([^;]*?\)\s*\)\s*return\s*;/g)).toHaveLength(count);
+  });
   it("waits for a trusted affirmative click, focuses cancel and refuses overlap",async()=>{
     const {dialog,message,cancel,accept}=harness();
     const answer=confirmAction("删除 <b>记录</b>？","确认删除");
