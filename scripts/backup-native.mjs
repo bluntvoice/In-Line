@@ -1,12 +1,10 @@
 // Hosted debug build only. Observe the real renderer and native dialogs; never invoke product IPC.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync,
   readFileSync, statSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
-import { createServer } from 'node:net';
-import { once } from 'node:events';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { preview } from 'vite';
 
@@ -43,18 +41,79 @@ async function waitFor(label, read, timeout=14000) {
   }
   throw Error('timeout '+label);
 }
-const server = await preview({configFile:false, preview:{host:'127.0.0.1',port:1420,strictPort:true}});
-// WebView2 may not publish DevToolsActivePort. Use an ephemeral loopback port
-// and one fresh browser profile for the WebViews belonging to this product.
-const socket=createServer().listen(0,'127.0.0.1');
-await once(socket,'listening');
-const port=socket.address().port;
-await new Promise(ok=>socket.close(ok));
+// The test preview adds one script in memory. Leave dist and the app bundle untouched.
+// No DevTools port, eval, IPC calls, dialog overrides or application state hooks.
+function observe(endpoint) {
+  if (location.hash!=='#/main') return;
+  const kind=window.confirm.constructor.name;
+  const source=Function.prototype.toString.call(window.confirm);
+  const confirm={kind,native:source.includes('[native code]'),plugin:source.includes('plugin:dialog|confirm')};
+  let probe,ack=0;
+  if (kind==='AsyncFunction' && confirm.plugin) {
+    const answer=window.confirm('合成确认测试，不执行任何操作');
+    probe={synchronousBranch:Boolean(answer)};
+    answer.then(value=>probe.resolved=value,()=>probe.rejected=true);
+  }
+  async function tick() {
+    const panel=document.querySelector('.backup-usage');
+    const rows=[...document.querySelectorAll('.backup-list article')];
+    const total=panel?.querySelector('strong');
+    const capacity=panel && {total:total.title, display:total.innerText, latest:panel.querySelector('span').innerText,
+      groups:[...panel.querySelectorAll('li')].map(li=>[li.innerText,li.title]),
+      rows:rows.map(row=>[row.querySelector('strong').innerText,row.querySelector('span').innerText,
+        row.querySelector('span').title])};
+    const allowed=['软件设置','立即备份'];
+    if(confirm.native && kind==='Function') allowed.push('仅保留最近 5 个');
+    const buttons=[...document.querySelectorAll('button')].filter(b=>!b.disabled && allowed.includes(b.innerText.trim()));
+    const reply=await fetch(endpoint,{method:'POST',body:JSON.stringify({ack,confirm,probe,capacity,
+      buttons:buttons.map(b=>b.innerText.trim())})});
+    const {id,label}=await reply.json();
+    if(id>ack) {
+      const button=buttons.find(b=>b.innerText.trim()===label);
+      const element=label==='capacity'?panel:button;
+      if(element) {
+        element.scrollIntoView({block:'center',behavior:'instant'});
+        const r=element.getBoundingClientRect();
+        if (element.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))) {
+          ack=id;
+          button?.click();
+        }
+      }
+    }
+    setTimeout(tick,180);
+  }
+  tick();
+}
+let view,order={id:0},requests=0;
+const endpoint='/ro4-'+randomUUID();
+const server = await preview({configFile:false,preview:{host:'127.0.0.1',port:1420,strictPort:true},
+  plugins:[{name:'ro4-observer',configurePreviewServer(server){
+    server.middlewares.use(async(req,res,next)=>{
+      if(req.headers.host!=='127.0.0.1:1420') return next();
+      if(req.url==='/' || req.url==='/index.html'){
+        requests++;
+        const html=readFileSync('dist/index.html','utf8');
+        res.setHeader('Content-Type','text/html; charset=utf-8');
+        return res.end(html.replace('</body>','<script src="'+endpoint+'.js"></script></body>'));
+      }
+      if(req.url===endpoint+'.js'){
+        res.setHeader('Content-Type','application/javascript; charset=utf-8');
+        return res.end('('+observe.toString()+')('+JSON.stringify(endpoint)+')');
+      }
+      if(req.url!==endpoint || req.method!=='POST'||req.headers.origin!=='http://127.0.0.1:1420') return next();
+      let body='';
+      req.setEncoding('utf8');
+      for await (const chunk of req) {
+        body+=chunk;
+        if(body.length>32768) return res.destroy();
+      }
+      view=JSON.parse(body);
+      res.end(JSON.stringify(order));
+    });
+  }}]});
 const app = spawn(exe, [], {stdio:'ignore', windowsHide:true, env:{...env,
   IN_LINE_MCP_TEST_DATA_ROOT:data, IN_LINE_MCP_TEST_SECURITY_ROOT:join(root,'security'),
-  IN_LINE_MCP_TEST_CODEX_HOME:join(root,'codex'), WEBVIEW2_USER_DATA_FOLDER:join(root,'webviews'),
-  WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS:'--remote-debugging-port='+port+
-    ' --remote-debugging-address=127.0.0.1 --force-renderer-accessibility'}});
+  IN_LINE_MCP_TEST_CODEX_HOME:join(root,'codex')}});
 const watchdog = setTimeout(() => { app.kill(); process.exit(2); }, 235000);
 record('start',{pid:app.pid,info,dist:sha(readFileSync('dist/index.html'))});
 function native(action, choice='') {
@@ -69,68 +128,14 @@ function native(action, choice='') {
     assert.equal(ui.pid,app.pid);
     return ui;
   } finally {
-    if (existsSync(file)) picture(action+'-'+(choice==='取消'?'cancel':'save')+'.png',readFileSync(file));
+    if (existsSync(file)) picture(action+(choice ? (choice==='取消'?'-cancel':'-save') : '')+'.png',readFileSync(file));
   }
 }
 
-let ws, sequence=0, prompt;
-const pending = new Map();
-async function connect() {
-  let previous;
-  const target = await waitFor('main renderer',async () => {
-    const res=await fetch('http://127.0.0.1:'+port+'/json/list',{signal:AbortSignal.timeout(1500)}).catch(()=>null);
-    if(!res?.ok) return;
-    const pages=await res.json();
-    const views=pages.filter(p=>p.type==='page' && /^http:\/\/(127\.0\.0\.1:1420|tauri\.localhost)\//.test(p.url));
-    const routes=views.map(p=>new URL(p.url).hash).sort().join(',');
-    if (previous!==routes) record('views',{routes,count:pages.length});
-    previous=routes;
-    return views.find(p=>new URL(p.url).hash==='#/main');
-  },30000);
-  const url = new URL(target.webSocketDebuggerUrl);
-  assert.equal(Number(url.port),port);
-  assert.ok(['localhost','127.0.0.1'].includes(url.hostname));
-  url.hostname='127.0.0.1';
-  ws = new WebSocket(url);
-  await new Promise((ok,fail)=>{ ws.onopen=ok; ws.onerror=()=>fail(Error('CDP')); });
-  ws.onmessage = ({data}) => {
-    const msg = JSON.parse(data);
-    if (msg.method==='Page.javascriptDialogOpening') prompt=msg.params;
-    if (pending.has(msg.id)) pending.get(msg.id)(msg);
-  };
-  await send('Page.enable');
-}
-function send(method,params={}) {
-  return new Promise((ok,fail)=>{
-    const id=++sequence;
-    const timeout=setTimeout(()=>fail(Error('CDP timeout '+method)),12000);
-    pending.set(id,msg=>{
-      pending.delete(id);
-      clearTimeout(timeout);
-      if(msg.error) fail(Error(msg.error.message)); else ok(msg.result);
-    });
-    ws.send(JSON.stringify({id,method,params}));
-  });
-}
-async function dom(fn,arg) {
-  const answer = await send('Runtime.evaluate',{expression:'('+fn+')('+JSON.stringify(arg)+')',returnByValue:true});
-  assert.ok(!answer.exceptionDetails,'renderer read');
-  return answer.result.value;
-}
 async function click(label) {
-  const point = await waitFor(label,()=>dom(text=>{
-    const button = [...document.querySelectorAll('button')].find(b=>b.innerText.trim()===text && !b.disabled);
-    if (!button) return;
-    button.scrollIntoView({block:'center',behavior:'instant'});
-    const r=button.getBoundingClientRect(), x=r.x+r.width/2, y=r.y+r.height/2;
-    if (button.contains(document.elementFromPoint(x,y))) return {x,y};
-  },label));
-  for (const type of ['mousePressed','mouseReleased'])
-    await send('Input.dispatchMouseEvent',{type,...point,button:'left',clickCount:1});
-}
-async function capture(name) {
-  const shot = await send('Page.captureScreenshot',{format:'png'});
-  picture(name+'.png',Buffer.from(shot.data,'base64'));
+  order={label,id:order.id+1};
+  if (label==='仅保留最近 5 个') return sleep(1300);
+  await waitFor(label,()=>view?.ack===order.id);
 }
 function snapshot(label) {
   const files = readdirSync(backups,{recursive:true,withFileTypes:true}).filter(f=>f.isFile()).map(f=>{
@@ -149,31 +154,23 @@ function size(n) {
 }
 async function usage(label, state, groups) {
   const db=state.files.filter(x=>x.name.endsWith('.db'));
-  const view=await waitFor('capacity '+label,()=>dom(count=>{
-    const panel=document.querySelector('.backup-usage');
-    const rows=[...document.querySelectorAll('.backup-list article')];
-    if (!panel || rows.length!==count) return;
-    panel.scrollIntoView({block:'center',behavior:'instant'});
-    const total=panel.querySelector('strong');
-    return {total:total.title, display:total.innerText, latest:panel.querySelector('span').innerText,
-      groups:[...panel.querySelectorAll('li')].map(li=>[li.innerText,li.title]),
-      rows:rows.map(row=>[row.querySelector('strong').innerText,row.querySelector('span').innerText,
-        row.querySelector('span').title])};
-  },db.length));
-  record('capacity',{label,...view});
-  await capture(label);
+  await waitFor('capacity '+label,()=>view?.capacity?.rows.length===db.length);
+  await click('capacity');
+  const current=view.capacity;
+  record('capacity',{label,...current});
+  if (label==='auto'||label==='mixed') native(label);
   const total=state.files.reduce((sum,f)=>sum+f.bytes,0);
-  assert.equal(view.total,total+' 字节');
-  assert.equal(view.display,'目录合计 '+size(total));
-  assert.ok(view.latest.startsWith('最近生成成功 · '+(state.latest.includes('-auto')?'自动':'手动')));
-  assert.equal(view.groups.length,groups.length);
+  assert.equal(current.total,total+' 字节');
+  assert.equal(current.display,'目录合计 '+size(total));
+  assert.ok(current.latest.startsWith('最近生成成功 · '+(state.latest.includes('-auto')?'自动':'手动')));
+  assert.equal(current.groups.length,groups.length);
   for (const [source,pattern] of groups) {
     const files=state.files.filter(f=>pattern.test(f.name));
     const bytes=files.reduce((sum,f)=>sum+f.bytes,0);
-    assert.ok(view.groups.some(([text,title])=>title===bytes+' 字节' &&
+    assert.ok(current.groups.some(([text,title])=>title===bytes+' 字节' &&
       text===source+' '+files.length+' 份 · '+size(bytes)),source);
     for (const f of files.filter(f=>f.name.endsWith('.db'))) {
-      assert.ok(view.rows.some(([name,desc,title])=>name===f.name && desc.startsWith(source+' · ') &&
+      assert.ok(current.rows.some(([name,desc,title])=>name===f.name && desc.startsWith(source+' · ') &&
         desc.endsWith(' · '+size(f.bytes)) && title===f.bytes+' 字节'),f.name);
     }
   }
@@ -202,22 +199,11 @@ async function backup(action, choice, state) {
 async function run() {
   await waitFor('auto',()=>existsSync(receipt),40000);
   assert.ok(native('maximize').maximized);
-  await connect();
-  await click('软件设置');
-  const confirm=await dom(()=>({kind:window.confirm.constructor.name,
-    native:Function.prototype.toString.call(window.confirm).includes('[native code]'),
-    plugin:Function.prototype.toString.call(window.confirm).includes('plugin:dialog|confirm')}));
+  await waitFor('observer',()=>view,25000);
+  const {confirm}=view;
   record('confirm',confirm);
-  if (confirm.kind==='AsyncFunction' && confirm.plugin) {
-    // A harmless question, with no business action connected to the answer.
-    const probe=await send('Runtime.evaluate',{expression:`(async()=>{
-      const answer=window.confirm('合成确认测试，不执行任何操作');
-      const synchronousBranch=Boolean(answer);
-      try { return {synchronousBranch,resolved:await answer}; }
-      catch { return {synchronousBranch,rejected:true}; }
-    })()`,awaitPromise:true,returnByValue:true});
-    record('neutralProbe',probe.result.value);
-  }
+  await click('软件设置');
+  if (view.probe) record('neutralProbe',view.probe);
   let state=snapshot('auto');
   assert.equal(state.files.length,1);
   assert.match(state.latest,/-auto\.db$/);
@@ -252,12 +238,9 @@ async function run() {
     throw Error('unsafe confirmation contract');
   }
   await click('仅保留最近 5 个');
-  await waitFor('cleanup dialog',()=>prompt);
-  record('cleanup',{type:prompt.type,message:prompt.message,accept:false});
-  assert.equal(prompt.type,'confirm');
-  await send('Page.handleJavaScriptDialog',{accept:false});
-  await waitFor('cancel complete',()=>dom(()=>[...document.querySelectorAll('.backup-toolbar button')]
-    .some(b=>!b.disabled && b.innerText.trim()==='仅保留最近 5 个')));
+  const prompt=native('cleanup');
+  assert.equal(prompt.choice,'取消');
+  await waitFor('cancel complete',()=>view.ack===order.id && view.buttons.includes('仅保留最近 5 个'));
   await sleep(2800);
   assert.deepEqual(snapshot('cancel-cleanup'),state);
   for (const line of ['警告：全部 5 份普通备份都将被删除！','不含联系人智能关联的私有学习数据',
@@ -269,10 +252,10 @@ try {
   record('pass',{pid:app.pid});
 } catch (error) {
   record('failure',{message:error.message.slice(0,260),at:error.stack.split('\n').find(s=>s.includes('backup-native.mjs:'))});
-  if (ws?.readyState===1 && !prompt) await capture('failure').catch(()=>{});
+  record('preview',{requests,observed:!!view});
+  try { native('failure'); } catch { record('screenshotUnavailable',{}); }
   process.exitCode=1;
 } finally {
-  ws?.close();
   if (app.exitCode===null) {
     try {
       native('exit');
