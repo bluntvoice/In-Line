@@ -24,7 +24,7 @@ fn ro4_hosted_backup_ui() {
         .unwrap();
     assert!(head.status.success());
     if head.stdout.split(|b| *b == b'\n').nth(1)
-        != Some(&b"parent acff52a5507399ef705a6b32c7a85bbbb254e237"[..])
+        != Some(&b"parent 2e07c65cb4d6d5b1dd5f246a98d904f67e7d5903"[..])
     {
         return;
     }

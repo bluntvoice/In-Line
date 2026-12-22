@@ -2,6 +2,7 @@ import { useEffect,useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { AlertTriangle,CheckCircle2,ChevronRight,Copy,DatabaseBackup,FileInput,FolderOpen,Keyboard,Plug,RefreshCw,RotateCcw,Trash2,X } from "lucide-react";
 import { api } from "../api";
+import { confirmAction } from "../lib/confirm-action";
 import type { BackupConflictItem,BackupInfo,BackupMergeResult,BackupOverview } from "../types";
 import { backupCleanupMessage,backupFailureGuidance,backupSize,backupSource,backupUsage,prioritizeBackups } from "../lib/backup-ux";
 import { shortcutFromKeyboardEvent,shortcutUsageHint } from "../lib/global-shortcut";
@@ -36,7 +37,7 @@ export default function SettingsPanel({backups,settings,isDatabaseEmpty,onChange
   const [shortcut,setShortcut]=useState(settings.global_shortcut??"Alt+I");
   const [shortcutRecording,setShortcutRecording]=useState(false);
   const [shortcutFeedback,setShortcutFeedback]=useState<{tone:"idle"|"checking"|"success"|"error";message:string}>({tone:"idle",message:"点击输入框，然后直接按下新的组合键"});
-  const [visibleBackups,setVisibleBackups]=useState(backups);
+  const [fallback,setFallback]=useState(backups);
   const [overview,setOverview]=useState<BackupOverview|null>(null);
   const usage=overview&&backupUsage(overview);
   const [busy,setBusy]=useState("");
@@ -51,12 +52,13 @@ export default function SettingsPanel({backups,settings,isDatabaseEmpty,onChange
   useEffect(()=>setWeekStart(settings.week_start_day==="sunday"?"sunday":"monday"),[settings]);
   useEffect(()=>setRateMode(settings.statistics_rate_mode==="closure"?"closure":"processing"),[settings]);
   useEffect(()=>setShortcut(settings.global_shortcut??"Alt+I"),[settings]);
-  useEffect(()=>setVisibleBackups(prioritizeBackups(backups,highlightedBackup)),[backups,highlightedBackup]);
+  const visibleBackups=prioritizeBackups(overview?.backups??fallback,highlightedBackup);
+  useEffect(()=>setFallback(backups),[backups]);
   useEffect(()=>{
     let active=true;
     if(busy)return;
     const sync=()=>void api.backupOverview().then(scan=>{
-      if(active){setOverview(scan);setVisibleBackups(prioritizeBackups(scan.backups,highlightedBackup));}
+      if(active)setOverview(scan);
     }).catch(()=>{if(active)setOverview(null);});
     sync();
     const timer=window.setInterval(sync,2500);
@@ -69,10 +71,9 @@ export default function SettingsPanel({backups,settings,isDatabaseEmpty,onChange
     return()=>window.removeEventListener("keydown",close);
   },[mcpDialog,importConflicts.length]);
 
-  const refreshBackups=async(showMessage=false,pinnedPath=highlightedBackup)=>{
+  const refreshBackups=async(showMessage=false)=>{
     const scan=await api.backupOverview();
     setOverview(scan);
-    setVisibleBackups(prioritizeBackups(scan.backups,pinnedPath));
     if(showMessage)notify("备份列表已刷新");
   };
   const manualRefresh=async()=>{
@@ -117,12 +118,12 @@ export default function SettingsPanel({backups,settings,isDatabaseEmpty,onChange
       const result=await api.restoreBackup(value.path);
       showRestoreSuccess(result);
       if(result.conflicts.length)setImportConflicts(result.conflicts);
-      const pinnedPath=value.name.includes("-import")?value.path:highlightedBackup;
-      await refreshBackups(false,pinnedPath).catch(()=>undefined);
+      if(value.name.includes("-import"))setHighlightedBackup(value.path);
+      await refreshBackups().catch(()=>setOverview(null));
       onChanged();
     }catch(error){
       showBackupFailure(error,"restore",value);
-      await refreshBackups(false,highlightedBackup).catch(()=>undefined);
+      await refreshBackups().catch(()=>setOverview(null));
     }finally{setBusy("");}
   };
   const importAndRestore=async()=>{
@@ -130,23 +131,24 @@ export default function SettingsPanel({backups,settings,isDatabaseEmpty,onChange
       const selected=await open({multiple:false,directory:false,filters:[{name:"In Line 数据库备份",extensions:["db"]}]});
       const path=Array.isArray(selected)?selected[0]:selected;
       if(!path)return;
-      if(!window.confirm(isDatabaseEmpty?"将校验所选备份并恢复到当前空数据库。恢复前仍会自动创建安全备份，是否继续？":"将校验所选备份并与当前数据安全合并：相同事项合并记录，不同内容保留为冲突事项，备份中的软件设置会覆盖当前设置。恢复前会自动备份当前数据，是否继续？"))return;
+      if(!await confirmAction(isDatabaseEmpty?"将校验所选备份并恢复到当前空数据库。恢复前仍会自动创建安全备份，是否继续？":"将校验所选备份并与当前数据安全合并：相同事项合并记录，不同内容保留为冲突事项，备份中的软件设置会覆盖当前设置。恢复前会自动备份当前数据，是否继续？","导入并恢复"))return;
       setBusy("import");
       const value=await api.importBackup(path);
       setHighlightedBackup(value.path);
-      setVisibleBackups(current=>prioritizeBackups([value,...current],value.path));
+      setFallback([value,...visibleBackups]);
+      setOverview(null);
       setBusy("");
       await mergeBackup(value);
     }catch(error){showBackupFailure(error,"import");setBusy("");}
   };
   const restore=async(value:BackupInfo)=>{
-    if(!window.confirm("将所选备份与当前数据合并：相同事项合并记录，不同内容保留为“冲突”事项；备份中的软件设置会覆盖当前设置。系统会先自动备份当前数据，是否继续？"))return;
+    if(!await confirmAction("将所选备份与当前数据合并：相同事项合并记录，不同内容保留为“冲突”事项；备份中的软件设置会覆盖当前设置。系统会先自动备份当前数据，是否继续？","确认恢复"))return;
     await mergeBackup(value);
   };
   const remove=async(value:BackupInfo)=>{
-    if(!window.confirm(`确定删除备份“${value.name}”吗？删除后无法恢复。`))return;
+    if(!await confirmAction(`确定删除备份“${value.name}”吗？删除后无法恢复。`,"确认删除"))return;
     setBusy(value.path);
-    try{await api.deleteBackup(value.path);if(highlightedBackup===value.path)setHighlightedBackup(null);notify("备份已删除");await refreshBackups(false,highlightedBackup===value.path?null:highlightedBackup);}
+    try{await api.deleteBackup(value.path);if(highlightedBackup===value.path)setHighlightedBackup(null);notify("备份已删除");await refreshBackups();}
     catch(error){notify("删除失败："+String(error));}
     finally{setBusy("");}
   };
@@ -154,14 +156,14 @@ export default function SettingsPanel({backups,settings,isDatabaseEmpty,onChange
     setBusy("cleanup");setCleanupFeedback(null);
     try{
       const values=await api.listBackups();
-      setVisibleBackups(prioritizeBackups(values,highlightedBackup));
       const message=backupCleanupMessage(values);
       if(!message){notify("备份不超过 5 个，无需清理");return;}
-      if(!window.confirm(message))return;
+      if(!await confirmAction(message,"确认清理"))return;
       const result=await api.cleanupBackups(values);
       const pinned=result.backups.some(value=>value.path===highlightedBackup)?highlightedBackup:null;
       setHighlightedBackup(pinned);
-      setVisibleBackups(prioritizeBackups(result.backups,pinned));
+      setFallback(result.backups);
+      setOverview(null);
       if(retryBackup&&!result.backups.some(value=>value.path===retryBackup.path)){setRetryBackup(null);setBackupNotice(null);}
       const text=`已清理 ${result.deletedCount} 个备份，保留 ${result.backups.length} 个。`+(result.failures.length?` ${result.failures.length} 个删除失败：`+result.failures.map(value=>`${value.name}（${value.reason}）`).join("；"):"");
       setCleanupFeedback({error:result.failures.length>0,text});notify(text);onChanged();

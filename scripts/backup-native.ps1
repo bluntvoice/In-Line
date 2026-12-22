@@ -77,7 +77,7 @@ if ($Action -eq 'maximize') {
     $handle = [IntPtr]$main.Current.NativeWindowHandle
     [void][BackupUi]::ShowWindow($handle,3)
     $result.maximized = [BackupUi]::IsZoomed($handle)
-} elseif ($Action -in @('auto','mixed','failure')) {
+} elseif ($Action -in @('auto','mixed','cleanup','failure')) {
     $main = Wait-ProductWindow '.' '^In Line.*排着呢'
     try { $main.SetFocus() } catch [InvalidOperationException] {}
     Start-Sleep -Milliseconds 350
@@ -93,21 +93,6 @@ if ($Action -eq 'maximize') {
         $graphics.CopyFromScreen(0,0,0,0,$bitmap.Size)
         $bitmap.Save((Join-Path $env:RO4_OUTPUT "$Action-.png"),[Drawing.Imaging.ImageFormat]::Png)
     } finally { $graphics.Dispose(); $bitmap.Dispose() }
-} elseif ($Action -eq 'cleanup') {
-    # Only cancel a visible warning under this app or its own WebView2 process.
-    $owners = @($Product) + @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$Product AND Name='msedgewebview2.exe'" |
-        ForEach-Object { $_.ProcessId })
-    $controls = foreach ($window in (Get-TopWindows)) {
-        if ($window.Current.ProcessId -notin $owners -or $window.Current.IsOffscreen) { continue }
-        $texts = @(Get-ChildrenOfType $window ([Windows.Automation.ControlType]::Text) | ForEach-Object { $_.Current.Name }) -join ' '
-        if ($texts -notmatch '警告：全部') { continue }
-        $result.message = $texts.Substring($texts.IndexOf('警告：全部')).Split('？')[0]
-        Get-ChildrenOfType $window ([Windows.Automation.ControlType]::Button) |
-            Where-Object { $_.Current.Name -in @('取消','Cancel') }
-    }
-    if (@($controls).Count -ne 1) { throw 'cannot identify cleanup cancel button' }
-    Invoke-VisibleControl @($controls)[0]
-    $result.choice = '取消'
 } else {
     if ($Action -in @('tray','exit')) {
         foreach ($bar in (Get-TopWindows | Where-Object { $_.Current.ClassName -eq 'Shell_TrayWnd' })) {

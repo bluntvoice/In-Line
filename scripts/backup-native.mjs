@@ -48,12 +48,7 @@ function observe(endpoint) {
   const kind=window.confirm.constructor.name;
   const source=Function.prototype.toString.call(window.confirm);
   const confirm={kind,native:source.includes('[native code]'),plugin:source.includes('plugin:dialog|confirm')};
-  let probe,ack=0;
-  if (kind==='AsyncFunction' && confirm.plugin) {
-    const answer=window.confirm('合成确认测试，不执行任何操作');
-    probe={synchronousBranch:Boolean(answer)};
-    answer.then(value=>probe.resolved=value,()=>probe.rejected=true);
-  }
+  let ack=0;
   async function tick() {
     const panel=document.querySelector('.backup-usage');
     const rows=[...document.querySelectorAll('.backup-list article')];
@@ -62,10 +57,12 @@ function observe(endpoint) {
       groups:[...panel.querySelectorAll('li')].map(li=>[li.innerText,li.title]),
       rows:rows.map(row=>[row.querySelector('strong').innerText,row.querySelector('span').innerText,
         row.querySelector('span').title])};
-    const allowed=['软件设置','立即备份'];
-    if(confirm.native && kind==='Function') allowed.push('仅保留最近 5 个');
-    const buttons=[...document.querySelectorAll('button')].filter(b=>!b.disabled && allowed.includes(b.innerText.trim()));
-    const reply=await fetch(endpoint,{method:'POST',body:JSON.stringify({ack,confirm,probe,capacity,
+    const modal=document.querySelector('dialog.action-confirm[open]');
+    const prompt=modal && {message:modal.querySelector('p').innerText,focus:document.activeElement.innerText,
+      actions:[...modal.querySelectorAll('button')].map(b=>b.innerText.trim())};
+    const allowed=modal?['取消']:['软件设置','立即备份','仅保留最近 5 个'];
+    const buttons=[...(modal??document).querySelectorAll('button')].filter(b=>!b.disabled && allowed.includes(b.innerText.trim()));
+    const reply=await fetch(endpoint,{method:'POST',body:JSON.stringify({ack,confirm,prompt,capacity,
       buttons:buttons.map(b=>b.innerText.trim())})});
     const {id,label}=await reply.json();
     if(id>ack) {
@@ -203,7 +200,7 @@ async function run() {
   const {confirm}=view;
   record('confirm',confirm);
   await click('软件设置');
-  if (view.probe) record('neutralProbe',view.probe);
+  assert.equal(view.prompt,null);
   let state=snapshot('auto');
   assert.equal(state.files.length,1);
   assert.match(state.latest,/-auto\.db$/);
@@ -233,14 +230,18 @@ async function run() {
   groups.push(['恢复前保护',/-before-restore/],['来源未知',/^来源/],['历史 MCP',/^manual-mcp/],
     ['其他及临时文件',/\.tmp$/]);
   await usage('mixed',state,groups);
-  if (!confirm.native || confirm.kind!=='Function') {
-    record('cleanupBlocked',{reason:'synchronous call site requires native boolean confirm',clicked:false});
-    throw Error('unsafe confirmation contract');
-  }
+  // The plugin may still be async. The approved page must use the app modal first.
+  const settings=readFileSync('src/components/SettingsPanel.tsx','utf8');
+  assert.ok(!settings.includes('window.confirm') &&
+    settings.includes('if(!await confirmAction(message,"确认清理"))return;'));
   await click('仅保留最近 5 个');
-  const prompt=native('cleanup');
-  assert.equal(prompt.choice,'取消');
-  await waitFor('cancel complete',()=>view.ack===order.id && view.buttons.includes('仅保留最近 5 个'));
+  const prompt=await waitFor('cleanup warning',()=>view.prompt);
+  record('cleanup',prompt);
+  assert.equal(prompt.focus,'取消');
+  assert.deepEqual(prompt.actions,['取消','确认清理']);
+  native('cleanup');
+  await click('取消');
+  await waitFor('cancel complete',()=>!view.prompt && view.buttons.includes('仅保留最近 5 个'));
   await sleep(2800);
   assert.deepEqual(snapshot('cancel-cleanup'),state);
   for (const line of ['警告：全部 5 份普通备份都将被删除！','不含联系人智能关联的私有学习数据',
