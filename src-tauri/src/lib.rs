@@ -1112,6 +1112,15 @@ fn mcp_revoke_client(
     security.revoke(&id).map_err(mcp_error)
 }
 #[tauri::command]
+fn mcp_delete_revoked_client(
+    window: tauri::WebviewWindow,
+    security: State<McpSecurity>,
+    id: String,
+) -> Result<(), String> {
+    mcp_local(&window)?;
+    security.delete_revoked_client(&id).map_err(mcp_error)
+}
+#[tauri::command]
 fn mcp_update_client(
     window: tauri::WebviewWindow,
     security: State<McpSecurity>,
@@ -1898,6 +1907,7 @@ pub fn run() {
             mcp_reuse_onboarding,
             mcp_rotate_onboarding,
             mcp_revoke_client,
+            mcp_delete_revoked_client,
             mcp_update_client,
             mcp_set_groups,
             mcp_set_paused,

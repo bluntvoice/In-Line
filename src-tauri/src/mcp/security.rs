@@ -459,6 +459,20 @@ impl Security {
             Ok(())
         })
     }
+    pub fn delete_revoked_client(&self, id: &str) -> Result<(), McpError> {
+        self.change(|store| {
+            let index = store
+                .clients
+                .iter()
+                .position(|client| client.id == id)
+                .ok_or_else(|| McpError::new("not_found"))?;
+            if !store.clients[index].revoked {
+                return Err(McpError::new("client_not_revoked"));
+            }
+            store.clients.remove(index);
+            Ok(())
+        })
+    }
     pub fn update_client(
         &self,
         id: &str,
@@ -612,6 +626,45 @@ mod tests {
         assert!(!serde_json::to_string(&security.view().unwrap())
             .unwrap()
             .contains(&creds.token));
+    }
+    #[test]
+    fn delete_rejects_active_and_missing_clients_without_changes() {
+        let root = root();
+        let security = Security::open_at(root.clone()).unwrap();
+        let active = credentials(security.grant(grant()).unwrap());
+        let before = serde_json::to_value(security.view().unwrap()).unwrap();
+        for (id, code) in [
+            (active.client_id.as_str(), "client_not_revoked"),
+            ("missing", "not_found"),
+        ] {
+            assert_eq!(security.delete_revoked_client(id).unwrap_err().code, code);
+            assert_eq!(
+                serde_json::to_value(security.view().unwrap()).unwrap(),
+                before
+            );
+            let disk = Security::read_at(&root).unwrap();
+            assert_eq!(serde_json::to_value(disk.view()).unwrap(), before);
+            assert!(disk.authorize(&active).is_ok());
+        }
+    }
+    #[test]
+    fn delete_revoked_client_persists_and_preserves_other_grants() {
+        let root = root();
+        let security = Security::open_at(root.clone()).unwrap();
+        let old = credentials(security.grant(grant()).unwrap());
+        let active = credentials(security.grant(grant()).unwrap());
+        security.revoke(&old.client_id).unwrap();
+        let before = security.view().unwrap();
+        security.delete_revoked_client(&old.client_id).unwrap();
+        let disk = Security::read_at(&root).unwrap();
+        for view in [security.view().unwrap(), disk.view()] {
+            assert_eq!(view.revision, before.revision + 1);
+            assert_eq!(view.clients.len(), 1);
+            assert_eq!(view.clients[0].id, active.client_id);
+        }
+        assert_eq!(disk.authorize(&old).err().unwrap().code, "unauthenticated");
+        let permissions = disk.authorize(&active).unwrap().permissions;
+        assert!(permissions.regular_read && !permissions.full_read && !permissions.write);
     }
     #[test]
     fn rotate_revoke_pause_and_group_intersection() {

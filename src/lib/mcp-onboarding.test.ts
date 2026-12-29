@@ -1,8 +1,13 @@
 import {describe,expect,it} from "vitest";
-import {canPrepare,initialMcpIdentity,reusableMcpClients,type McpClient} from "./mcp-onboarding";
+import {canPrepare,groupMcpClients,initialMcpIdentity,reusableMcpClients,type McpClient} from "./mcp-onboarding";
 
 describe("existing MCP identity selection",()=>{
   const client=(id:string,kind="codex",revoked=false):McpClient=>({id,name:id,kind,revoked,permissions:{regularRead:true,fullRead:false,write:false},scope:{departments:["A"],taskTypes:["T"]}});
+  it("groups all client kinds by revocation and preserves their order",()=>{
+    const cli=client("cli","cli"),old=client("old","codex",true),active=client("active"),oldCli=client("old-cli","cli",true);
+    expect(groupMcpClients([cli,old,active,oldCli])).toEqual({active:[cli,active],revoked:[old,oldCli]});
+    expect(groupMcpClients([])).toEqual({active:[],revoked:[]});
+  });
   it("reuses a sole active Codex identity without choosing CLI or revoked identities",()=>{
     const clients=[client("active"),client("revoked","codex",true),client("cli","cli")];
     expect(reusableMcpClients(clients).map(c=>c.id)).toEqual(["active"]);

@@ -50,6 +50,7 @@ impl McpError {
         let message = match code {
             "unauthenticated" => "请在In Line软件设置中为当前客户端授权并配置环境凭证",
             "revoked" => "客户端授权已撤销，请由用户在软件内重新授权",
+            "client_not_revoked" => "请先撤销该客户端授权，再执行删除",
             "paused" => "MCP已由用户暂停，请由用户在软件内恢复",
             "sensitive_notice_required" => "首次启用完整读取或写入须在软件内确认风险提示",
             "forbidden" => "当前客户端没有所需权限或事项超出授权范围",

@@ -1,6 +1,7 @@
 import {useEffect,useRef,useState,type ReactNode} from "react";
 import {Plug} from "lucide-react";
 import {api} from "../api";
+import {confirmAction} from "../lib/confirm-action";
 import ConnectionDialog from "./ConnectionDialog";
 import McpStorageGate from "./McpStorageGate";
 import McpFaultSetting from "./McpFaultSetting";
@@ -8,10 +9,16 @@ import McpAuditSetting from "./McpAuditSetting";
 import McpBatchSetting from "./McpBatchSetting";
 import McpJobsSetting from "./McpJobsSetting";
 import McpCacheSetting from "./McpCacheSetting";
-import {canPrepare,defaultPermissions,initialMcpIdentity,reusableMcpClients,parseScope,prepareAndCopy,receiptExpired} from "../lib/mcp-onboarding";
+import {canPrepare,groupMcpClients,defaultPermissions,initialMcpIdentity,reusableMcpClients,parseScope,prepareAndCopy,receiptExpired} from "../lib/mcp-onboarding";
 import type {McpAuthorizationDiagnostic,McpClient,McpClientPreset,McpPermissions,McpReceipt,McpSecurityState} from "../lib/mcp-onboarding";
 
 const labels:[keyof McpPermissions,string][]=[["regularRead","常规读取"],["fullRead","完整读取"],["write","日常写入"]];
+function PermissionTags({permissions}:{permissions:McpPermissions}){
+  const enabled=labels.filter(([key])=>permissions[key]);
+  return <div className="mcp-tags">{enabled.length
+    ?enabled.map(([key,label])=><span className="mcp-tag" key={key}>{label}</span>)
+    :<span className="mcp-tag muted">未开启权限</span>}</div>;
+}
 export function ClientChoice({presets,value,busy,onChange}:{presets:McpClientPreset[];value:string;busy:boolean;onChange:(id:string)=>void}){
   return <label>客户端<select aria-label="客户端" value={value} disabled={busy} onChange={e=>onChange(e.target.value)}>{presets.map(p=><option key={p.id} value={p.id}>{p.label}{p.available?"":" · "+p.status}</option>)}</select></label>;
 }
@@ -28,8 +35,8 @@ function McpSecurityControls({notify,guide}:SettingProps){
   const [editing,setEditing]=useState<McpClient|null>(null),[receipt,setReceipt]=useState<McpReceipt|null>(null),[now,setNow]=useState(Date.now());
   const [identityId,setIdentityId]=useState("new");
   const busyRef=useRef(false);
-  const [diagnostic,setDiagnostic]=useState<McpAuthorizationDiagnostic|null>(null);
-  const diagnose=async(id:string|null)=>{if(busyRef.current)return;busyRef.current=true;setBusy(true);setError("");setDiagnostic(null);try{setDiagnostic(await api.mcpAuthorizationDiagnostic(id));}catch(e){setError(String(e));}finally{busyRef.current=false;setBusy(false);}};
+  const [diagnostic,setDiagnostic]=useState<{clientId:string|null;result:McpAuthorizationDiagnostic}|null>(null);
+  const diagnose=async(id:string|null)=>{if(busyRef.current)return;busyRef.current=true;setBusy(true);setError("");setDiagnostic(null);try{setDiagnostic({clientId:id,result:await api.mcpAuthorizationDiagnostic(id)});}catch(e){setError(String(e));}finally{busyRef.current=false;setBusy(false);}};
   const [risk,setRisk]=useState(false);const pendingRisk=useRef<(()=>Promise<unknown>)|null>(null);
   const reload=async()=>{try{setState(await api.mcpSecurityState());}catch(e){setState(null);throw e;}};
   useEffect(()=>{let active=true;void api.mcpSecurityState().then(value=>{if(active)setState(value);}).catch(e=>{if(active)setError(String(e));});return()=>{active=false;};},[]);
@@ -72,20 +79,73 @@ function McpSecurityControls({notify,guide}:SettingProps){
   const blocked=state?labels.filter(([key])=>permissions[key]&&!state.groups[key]):[];
   const needsNotice=Boolean(!reusing&&state&&!state.sensitiveNoticeAcknowledged&&(permissions.fullRead||permissions.write));
   const confirmMissing=reusing?!identityId:(blocked.length>0&&!enableGlobal)||(Boolean(state?.paused)&&!resume)||(needsNotice&&!acknowledged);
-  return <><div className="setting-row mcp-connection-row"><div><strong>AI 接入（MCP / CLI）</strong><span>在接入窗口选择客户端和权限，再复制提示词交给 AI</span></div><button className="button secondary" disabled={busy} onClick={()=>{setError("");setState(null);setOpen(true);void api.mcpSecurityState().then(next=>{setState(next);if(!receipt&&client==="codex")chooseIdentity(initialMcpIdentity(next.clients),next.clients);}).catch(e=>{setState(null);setError(String(e));});}}><Plug size={16}/>连接 AI</button></div>
-  <details className="mcp-security-setting"><summary>已授权客户端与高级管理</summary>
-    <p>接入失败时，可对照当前窗口与导入器看到的授权存储。诊断不执行接入，不代表连接验证通过。</p>
-    <button className="button secondary" disabled={busy} onClick={()=>void diagnose(null)}>检查授权存储</button>
-    {diagnostic&&<div className="mcp-issued" role="region" aria-label="授权存储脱敏诊断"><p>仅含存储位置、文件标识、授权版本和客户端匹配摘要；包含本机路径。配置与当前会话连接均未由此诊断验证。</p><textarea readOnly aria-label="脱敏诊断结果" value={JSON.stringify(diagnostic,null,2)}/><button className="button secondary" disabled={busy} onClick={()=>void api.copyText(JSON.stringify(diagnostic,null,2)).then(()=>notify("脱敏诊断已复制，包含本机路径")).catch(e=>setError(String(e)))}>复制脱敏诊断</button></div>}
-    {risk&&<div role="dialog" aria-label="敏感权限首次提示" className="mcp-issued"><strong>完整读取及写入权限</strong><p>完整读取会向所选 AI 客户端开放授权范围内的办理说明等内容；写入会实际修改事项和统计。请只授权可信客户端并确认范围。历史撤销须在软件内批准。</p><div className="mcp-security-controls"><button className="button secondary" disabled={busy} onClick={()=>void act(async()=>{await api.mcpAcknowledgeSensitiveNotice();setRisk(false);const f=pendingRisk.current;pendingRisk.current=null;await f?.();})}>了解并继续</button><button className="button secondary" disabled={busy} onClick={()=>{pendingRisk.current=null;setRisk(false);}}>取消</button></div></div>}
+  const {active,revoked}=groupMcpClients(state?.clients??[]);
+  const revoke=async(value:McpClient)=>{
+    if(!await confirmAction(`确认撤销“${value.name}”的授权吗？撤销后该客户端将立即无法访问数据。`, "确认撤销"))return;
+    await act(async()=>{
+      await api.mcpRevokeClient(value.id);
+      if(receipt?.clientId===value.id)setReceipt(null);
+      if(diagnostic?.clientId===value.id)setDiagnostic(null);
+    });
+  };
+  const removeRevoked=async(value:McpClient)=>{
+    if(!await confirmAction(`确定永久删除已撤销的客户端“${value.name}”吗？删除后列表不再保留该记录，旧凭证仍保持失效。`, "删除客户端"))return;
+    await act(async()=>{
+      await api.mcpDeleteRevokedClient(value.id);
+      if(diagnostic?.clientId===value.id)setDiagnostic(null);
+      notify("已删除已撤销的 AI 客户端记录");
+    });
+  };
+  const clientList=(clients:McpClient[])=>state&&<ul className="mcp-client-list">{clients.map(value=>
+    <li key={value.id}>
+      <div className="mcp-client-info">
+        <div className="mcp-client-title"><strong>{value.name}</strong>
+          {value.revoked?<span className="mcp-tag muted">已撤销</span>:<span className="mcp-tag authorized">已授权 · 连接仍需验证</span>}
+        </div>
+        {!value.revoked&&<PermissionTags permissions={value.permissions}/>}
+        <small>部门：{value.scope.departments?(value.scope.departments.join("、")||"无"):"不限"} · 类型：{value.scope.taskTypes?(value.scope.taskTypes.join("、")||"无"):"不限"}</small>
+      </div>
+      <div className="mcp-button-actions">
+        <button className="button secondary" onClick={()=>void diagnose(value.id)}>接入诊断</button>
+        {value.revoked?<button className="button secondary danger" onClick={()=>void removeRevoked(value)}>删除</button>:<>
+          <button className="button secondary" onClick={()=>edit(value)}>权限</button>
+          <button className="button secondary" disabled={!canPrepare(state.onboardingClients.find(p=>p.id===presetId(value)),busy)} onClick={()=>void act(async()=>{const next=await api.mcpRotateOnboarding(value.id);reset();remember(next);setClient(presetId(value));setIdentityId(value.id);setPermissions({...value.permissions});setDepartments(value.scope.departments?.join("，")??"");setTypes(value.scope.taskTypes?.join("，")??"");setOpen(true);await copy(next);})}>轮换并接入</button>
+          <button className="button secondary danger" onClick={()=>void revoke(value)}>撤销</button>
+        </>}
+      </div>
+    </li>)}</ul>;
+  return <section className="mcp-settings" aria-labelledby="mcp-settings-title">
+    <header className="mcp-connection-row">
+      <div><strong id="mcp-settings-title">AI 接入（MCP / CLI）</strong><p>在接入窗口选择客户端和权限，再复制提示词交给 AI</p></div>
+      <div className="mcp-button-actions">
+        <button className="button primary" disabled={busy} onClick={()=>{setError("");setOpen(true);void api.mcpSecurityState().then(next=>{setState(next);if(!receipt&&client==="codex")chooseIdentity(initialMcpIdentity(next.clients),next.clients);}).catch(e=>{setState(null);setError(String(e));});}}><Plug size={16}/>连接 AI</button>
+        {guide}
+      </div>
+    </header>
+    {state?<div className="mcp-overview" role="status">
+      <strong className={state.paused?"paused":""}>{state.paused?"已暂停全部接入":"外部接入正常"}</strong>
+      <span>已授权 <b>{active.length}</b></span><span>已撤销 <b>{revoked.length}</b></span>
+      <div className="mcp-global-tags">全局权限<PermissionTags permissions={state.groups}/></div>
+    </div>:!error&&<p role="status">正在读取授权状态…</p>}
     {!open&&error&&<p role="alert" className="mcp-security-error">{error}</p>}
+  <details className="mcp-security-setting"><summary>全局权限开关与存储诊断</summary>
     {state&&<fieldset className="mcp-permission-fields" disabled={busy||risk}>
       <div className="mcp-security-controls"><label><input type="checkbox" checked={state.paused} onChange={e=>void act(()=>api.mcpSetPaused(e.target.checked))}/>暂停全部外部接入</label>{labels.map(([key,label])=><label key={key}><input type="checkbox" checked={state.groups[key]} onChange={e=>{const next={...state.groups,[key]:e.target.checked};sensitive(next,()=>api.mcpSetGroups(next));}}/>{label}</label>)}</div>
       <p>每个客户端独立授权，有效权限同时受全局开关限制。CLI 连接与聊天中的 MCP 连接分别验证。</p>
-      <ul className="mcp-client-list">{state.clients.map(value=><li key={value.id}><div><strong>{value.name}</strong><small>{value.revoked?"已撤销":"已授权 · 连接仍需验证"}{value.scope.departments?" · 部门："+(value.scope.departments.join("、")||"无"):""}{value.scope.taskTypes?" · 类型："+(value.scope.taskTypes.join("、")||"无"):""}</small></div><div className="mcp-button-actions"><button className="button secondary" onClick={()=>void diagnose(value.id)}>接入诊断</button>{!value.revoked&&<><button className="button secondary" onClick={()=>edit(value)}>权限</button><button className="button secondary" disabled={!canPrepare(state.onboardingClients.find(p=>p.id===presetId(value)),busy)} onClick={()=>void act(async()=>{const next=await api.mcpRotateOnboarding(value.id);reset();remember(next);setClient(presetId(value));setIdentityId(value.id);setPermissions({...value.permissions});setDepartments(value.scope.departments?.join("，")??"");setTypes(value.scope.taskTypes?.join("，")??"");setOpen(true);await copy(next);})}>轮换并接入</button><button className="button secondary danger" onClick={()=>void act(()=>api.mcpRevokeClient(value.id))}>撤销</button></>}</div></li>)}</ul>
     </fieldset>}
-    {guide}
+    <p>接入失败时，可对照当前窗口与导入器看到的授权存储。诊断不执行接入，不代表连接验证通过。</p>
+    <button className="button secondary" disabled={busy} onClick={()=>void diagnose(null)}>检查授权存储</button>
   </details>
+    {risk&&<div role="dialog" aria-label="敏感权限首次提示" className="mcp-issued"><strong>完整读取及写入权限</strong><p>完整读取会向所选 AI 客户端开放授权范围内的办理说明等内容；写入会实际修改事项和统计。请只授权可信客户端并确认范围。历史撤销须在软件内批准。</p><div className="mcp-security-controls"><button className="button secondary" disabled={busy} onClick={()=>void act(async()=>{await api.mcpAcknowledgeSensitiveNotice();setRisk(false);const f=pendingRisk.current;pendingRisk.current=null;await f?.();})}>了解并继续</button><button className="button secondary" disabled={busy} onClick={()=>{pendingRisk.current=null;setRisk(false);}}>取消</button></div></div>}
+    {state&&<fieldset className="mcp-permission-fields" disabled={busy||risk} aria-label="AI 客户端">
+      <h3>已授权客户端</h3>
+      {active.length?clientList(active):<p className="mcp-empty">暂无已授权客户端。点击「连接 AI」选择客户端并设置权限。</p>}
+      {revoked.length>0&&<details className="mcp-revoked-details">
+        <summary>已撤销的历史客户端（{revoked.length}）</summary>
+        {clientList(revoked)}
+      </details>}
+    </fieldset>}
+    {diagnostic&&<div className="mcp-issued" role="region" aria-label="授权存储脱敏诊断"><p>仅含存储位置、文件标识、授权版本和客户端匹配摘要；包含本机路径。配置与当前会话连接均未由此诊断验证。</p><textarea readOnly aria-label="脱敏诊断结果" value={JSON.stringify(diagnostic.result,null,2)}/><div className="mcp-button-actions"><button className="button secondary" disabled={busy} onClick={()=>void api.copyText(JSON.stringify(diagnostic.result,null,2)).then(()=>notify("脱敏诊断已复制，包含本机路径")).catch(e=>setError(String(e)))}>复制脱敏诊断</button><button className="button secondary" disabled={busy} onClick={()=>setDiagnostic(null)}>收起</button></div></div>}
   {open&&<ConnectionDialog title={editing?"修改客户端权限":"连接 AI · MCP / CLI"} busy={busy} onClose={()=>{if(editing)reset();setOpen(false);}}>
     {error&&<p role="alert" className="mcp-security-error">{error}</p>}
     {!state?<p role="status">{error?"授权状态读取失败，请关闭后重试。":"正在读取授权状态…"}</p>:<>
@@ -103,5 +163,9 @@ function McpSecurityControls({notify,guide}:SettingProps){
       {receipt&&<div className="mcp-issued"><label>接入提示词<textarea readOnly aria-label="接入提示词" value={receipt.prompt}/></label><p role="status">{expired?"接入提示词已过期；重新准备时优先复用原身份，不要重放旧指令。":"提示词 10 分钟内有效。配置验证不代表当前会话可用；须由原对话真实调用核验，自动恢复仍未验证。"}</p><div className="mcp-button-actions"><button className="button secondary" disabled={busy||expired} onClick={()=>void act(()=>copy(receipt))}>再次复制</button><button className="button secondary" disabled={busy} onClick={()=>{if(client==="codex")chooseIdentity(receipt.clientId);else{setReceipt(null);reset();}}}>发起新的接入</button></div></div>}
     </>}
   </ConnectionDialog>}
-  <McpBatchSetting/><McpAuditSetting/><McpJobsSetting/><McpCacheSetting/><McpFaultSetting/></>;
+    <section className="mcp-advanced" aria-labelledby="mcp-advanced-title">
+      <h3 id="mcp-advanced-title">高级管理与诊断</h3>
+      <McpBatchSetting/><McpAuditSetting/><McpJobsSetting/><McpCacheSetting/><McpFaultSetting/>
+    </section>
+  </section>;
 }

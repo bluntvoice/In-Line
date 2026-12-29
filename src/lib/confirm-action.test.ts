@@ -18,6 +18,7 @@ describe("in-app confirmation",()=>{
   it.each([
     ["App.tsx",3],
     ["components/SettingsPanel.tsx",4],
+    ["components/McpSecuritySetting.tsx",2],
     ["components/TaskDetail.tsx",4],
     ["components/TaskForm.tsx",1]
   ] as const)("guards each sensitive action in %s with an awaited decision",(file,count)=>{
