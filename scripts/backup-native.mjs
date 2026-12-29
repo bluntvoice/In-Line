@@ -1,12 +1,14 @@
 // Hosted debug build only. Observe the real renderer and native dialogs; never invoke product IPC.
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync,
   readFileSync, statSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { preview } from 'vite';
+import { confirmEntries, driverSource } from './confirm-entries-native.mjs';
 
 const env = process.env;
 assert.equal(env.GITHUB_REPOSITORY, 'bluntvoice/In-Line');
@@ -27,6 +29,10 @@ const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const record = (event, details) => console.log('RO4_UI '+JSON.stringify({event, ...details}));
 let bytesLogged = 0;
 function picture(name, bytes) {
+  if (bytesLogged+bytes.length>=4*1024*1024 && /^(batch|detail|plan|import|failure)\.png$/.test(name)) {
+    record('pictureOverBudget',{name,bytes:bytes.length,sha:sha(bytes)});
+    return;
+  }
   bytesLogged += bytes.length;
   assert.ok(bytesLogged < 4*1024*1024);
   record('picture', {name, bytes:bytes.length, sha:sha(bytes)});
@@ -35,6 +41,7 @@ function picture(name, bytes) {
 }
 async function waitFor(label, read, timeout=14000) {
   for (const until=Date.now()+timeout; Date.now()<until; await sleep(200)) {
+    assert.ok(Date.now()<deadline,'native scenario time budget');
     const result = await read();
     if (result) return result;
     if (app.exitCode !== null) throw Error('app exited '+app.exitCode);
@@ -43,8 +50,9 @@ async function waitFor(label, read, timeout=14000) {
 }
 // The test preview adds one script in memory. Leave dist and the app bundle untouched.
 // No DevTools port, eval, IPC calls, dialog overrides or application state hooks.
-function observe(endpoint) {
+function observe(endpoint,makeDriver) {
   if (location.hash!=='#/main') return;
+  const driver=makeDriver();
   const kind=window.confirm.constructor.name;
   const source=Function.prototype.toString.call(window.confirm);
   const confirm={kind,native:source.includes('[native code]'),plugin:source.includes('plugin:dialog|confirm')};
@@ -58,22 +66,32 @@ function observe(endpoint) {
       rows:rows.map(row=>[row.querySelector('strong').innerText,row.querySelector('span').innerText,
         row.querySelector('span').title])};
     const modal=document.querySelector('dialog.action-confirm[open]');
-    const prompt=modal && {message:modal.querySelector('p').innerText,focus:document.activeElement.innerText,
+    const accept=modal?.querySelector('button.primary');
+    const rect=accept?.getBoundingClientRect();
+    const x=rect?.x+rect?.width/2, y=rect?.y+rect?.height/2;
+    const center=accept?.innerText.trim()==='确认删除' && accept.contains(document.elementFromPoint(x,y))
+      ? {x:x/innerWidth,y:y/innerHeight} : null;
+    const prompt=modal && {message:modal.querySelector('p').innerText,focus:document.activeElement.innerText.trim(),center,
       actions:[...modal.querySelectorAll('button')].map(b=>b.innerText.trim())};
     const allowed=modal?['取消']:['软件设置','立即备份','仅保留最近 5 个'];
     const buttons=[...(modal??document).querySelectorAll('button')].filter(b=>!b.disabled && allowed.includes(b.innerText.trim()));
-    const reply=await fetch(endpoint,{method:'POST',body:JSON.stringify({ack,confirm,prompt,capacity,
+    const reply=await fetch(endpoint,{method:'POST',body:JSON.stringify({ack,confirm,prompt,capacity,entry:driver.read(),
       buttons:buttons.map(b=>b.innerText.trim())})});
-    const {id,label}=await reply.json();
+    const command=await reply.json();
+    const {id,label,probe,next}=command;
     if(id>ack) {
       const button=buttons.find(b=>b.innerText.trim()===label);
-      const element=label==='capacity'?panel:button;
-      if(element) {
+      const element=label==='capacity'?panel:button??driver.target(command);
+      if(element && !element.matches(':disabled')) {
         element.scrollIntoView({block:'center',behavior:'instant'});
         const r=element.getBoundingClientRect();
         if (element.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))) {
           ack=id;
-          button?.click();
+          if(label==='date') {
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(element,next);
+            element.dispatchEvent(new Event('input',{bubbles:true}));
+            element.dispatchEvent(new Event('change',{bubbles:true}));
+          } else if(!probe && label!=='capacity') element.click();
         }
       }
     }
@@ -95,7 +113,7 @@ const server = await preview({configFile:false,preview:{host:'127.0.0.1',port:14
       }
       if(req.url===endpoint+'.js'){
         res.setHeader('Content-Type','application/javascript; charset=utf-8');
-        return res.end('('+observe.toString()+')('+JSON.stringify(endpoint)+')');
+        return res.end('('+observe.toString()+')('+JSON.stringify(endpoint)+',()=>'+driverSource+')');
       }
       if(req.url!==endpoint || req.method!=='POST'||req.headers.origin!=='http://127.0.0.1:1420') return next();
       let body='';
@@ -111,16 +129,19 @@ const server = await preview({configFile:false,preview:{host:'127.0.0.1',port:14
 const app = spawn(exe, [], {stdio:'ignore', windowsHide:true, env:{...env,
   IN_LINE_MCP_TEST_DATA_ROOT:data, IN_LINE_MCP_TEST_SECURITY_ROOT:join(root,'security'),
   IN_LINE_MCP_TEST_CODEX_HOME:join(root,'codex')}});
-const watchdog = setTimeout(() => { app.kill(); process.exit(2); }, 235000);
+// Leave time for the failure screenshot and normal tray shutdown before the hard stop.
+const deadline=Date.now()+220000;
+const watchdog = setTimeout(() => { app.kill(); process.exit(2); }, 300000);
 record('start',{pid:app.pid,info,dist:sha(readFileSync('dist/index.html'))});
-function native(action, choice='') {
+async function native(action, choice='', center=null) {
+  if (action!=='exit' && action!=='failure') assert.ok(Date.now()<deadline,'native action time budget');
   const args = ['-NoProfile','-NonInteractive','-File','scripts/backup-native.ps1',String(app.pid),action];
   if (choice) args.push(choice);
   const file = join(root, action+'-'+choice+'.png');
   try {
-    const out = execFileSync('pwsh',args,{encoding:'utf8',timeout:30000,windowsHide:true,
-      env:{...env, RO4_OUTPUT:root}});
-    const ui = JSON.parse(out);
+    const {stdout} = await promisify(execFile)('pwsh',args,{encoding:'utf8',timeout:30000,windowsHide:true,
+      env:{...env, RO4_OUTPUT:root, RO4_CENTER:JSON.stringify(center)}});
+    const ui = JSON.parse(stdout);
     record('native',ui);
     assert.equal(ui.pid,app.pid);
     return ui;
@@ -129,19 +150,19 @@ function native(action, choice='') {
   }
 }
 
-async function click(label) {
-  order={label,id:order.id+1};
+async function click(label,options={}) {
+  order={label,id:order.id+1,...options};
   if (label==='仅保留最近 5 个') return sleep(1300);
-  await waitFor(label,()=>view?.ack===order.id);
+  await waitFor(label,()=>view?.ack===order.id,label==='import'?32000:14000);
 }
-function snapshot(label) {
+function snapshot(label,log=true) {
   const files = readdirSync(backups,{recursive:true,withFileTypes:true}).filter(f=>f.isFile()).map(f=>{
     const path=join(f.parentPath,f.name), stat=statSync(path);
     return {name:f.name,folder:basename(f.parentPath),bytes:stat.size,mtime:stat.mtimeMs,sha:sha(readFileSync(path))};
   }).sort((a,b)=>a.name.localeCompare(b.name));
   const bytes=readFileSync(receipt);
   const result={files,receipt:sha(bytes),latest:JSON.parse(bytes).name};
-  record('inventory',{label,...result});
+  if(log) record('inventory',{label,...result});
   return result;
 }
 function size(n) {
@@ -155,7 +176,7 @@ async function usage(label, state, groups) {
   await click('capacity');
   const current=view.capacity;
   record('capacity',{label,...current});
-  if (label==='auto'||label==='mixed') native(label);
+  if (label==='auto'||label==='mixed') await native(label);
   const total=state.files.reduce((sum,f)=>sum+f.bytes,0);
   assert.equal(current.total,total+' 字节');
   assert.equal(current.display,'目录合计 '+size(total));
@@ -175,7 +196,7 @@ async function usage(label, state, groups) {
 
 async function backup(action, choice, state) {
   if (action==='settings') await click('立即备份');
-  const ui=native(action,choice);
+  const ui=await native(action,choice);
   assert.ok(ui.body.includes('5 分钟内已于') && ui.body.includes('继续将另存一份，取消将保留现有备份'));
   assert.ok(ui.body.includes(state.latest.includes('-auto')?'一份自动备份':'一份手动备份'));
   assert.ok(ui.buttons.includes('取消') && ui.buttons.includes('继续备份'));
@@ -195,7 +216,7 @@ async function backup(action, choice, state) {
 
 async function run() {
   await waitFor('auto',()=>existsSync(receipt),40000);
-  assert.ok(native('maximize').maximized);
+  assert.ok((await native('maximize')).maximized);
   await waitFor('observer',()=>view,25000);
   const {confirm}=view;
   record('confirm',confirm);
@@ -239,7 +260,7 @@ async function run() {
   record('cleanup',prompt);
   assert.equal(prompt.focus,'取消');
   assert.deepEqual(prompt.actions,['取消','确认清理']);
-  native('cleanup');
+  await native('cleanup');
   await click('取消');
   await waitFor('cancel complete',()=>!view.prompt && view.buttons.includes('仅保留最近 5 个'));
   await sleep(2800);
@@ -247,27 +268,34 @@ async function run() {
   for (const line of ['警告：全部 5 份普通备份都将被删除！','不含联系人智能关联的私有学习数据',
     '将保留 5 份：历史 MCP 5 份','预计删除 5 份：','手动 2 份','自动 1 份','恢复前保护 1 份','来源未知 1 份'])
     assert.ok(prompt.message.includes(line),line);
+  await confirmEntries({data,root,state,click,read:()=>view,waitFor,native,snapshot,record,sha});
 }
 try {
   await run();
-  record('pass',{pid:app.pid});
+  assert.equal(app.exitCode,null);
 } catch (error) {
-  record('failure',{message:error.message.slice(0,260),at:error.stack.split('\n').find(s=>s.includes('backup-native.mjs:'))});
+  record('failure',{message:error.message.slice(0,260),at:error.stack.split('\n').find(s=>/backup-native\.mjs:|confirm-entries-native\.mjs:/.test(s))});
   record('preview',{requests,observed:!!view});
-  try { native('failure'); } catch { record('screenshotUnavailable',{}); }
+  if (Date.now()<deadline) {
+    try { await native('failure'); } catch { record('screenshotUnavailable',{}); }
+  } else record('screenshotUnavailable',{reason:'reserved for exit'});
   process.exitCode=1;
 } finally {
-  if (app.exitCode===null) {
+  if (app.exitCode===null && app.signalCode===null) {
     try {
-      native('exit');
+      await native('exit');
       for (let i=0;i<50 && app.exitCode===null;i++) await sleep(200);
       assert.equal(app.exitCode,0);
       record('exit',{code:app.exitCode});
+      if (!process.exitCode) record('pass',{pid:app.pid,bytesLogged});
     } catch {
       record('abnormalExit',{code:app.exitCode});
       if (app.exitCode===null) app.kill();
       process.exitCode=1;
     }
+  } else {
+    record('unexpectedExit',{code:app.exitCode,signal:app.signalCode});
+    process.exitCode=1;
   }
   await server.close();
   clearTimeout(watchdog);

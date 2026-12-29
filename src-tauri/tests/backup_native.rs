@@ -23,8 +23,11 @@ fn ro4_hosted_backup_ui() {
         .output()
         .unwrap();
     assert!(head.status.success());
-    if head.stdout.split(|b| *b == b'\n').nth(1)
-        != Some(&b"parent 3bd8871f2e91fc0cfc014cee2025ff435bc00a7e"[..])
+    let mut headers = head.stdout.split(|b| *b == b'\n');
+    if headers.nth(1) != Some(&b"parent 8331bb2f8e29fdf3d352716a8b36caac081df472"[..])
+        || headers
+            .next()
+            .is_some_and(|line| line.starts_with(b"parent "))
     {
         return;
     }
