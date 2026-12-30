@@ -172,9 +172,21 @@ async fn ro2_boundary_sizes_and_snapshot_cap() {
             }
         }
         if group.len() == 4 {
+            for extra in 5..=16 {
+                let page = ok(c
+                    .call(
+                        "query_tasks",
+                        args(
+                            json!({"text":format!("snapshot-cap-{extra}"),"statuses":["waiting_materials"]}),
+                            100,
+                        ),
+                    )
+                    .await);
+                assert_eq!(page["total"], 0);
+            }
             ro1b_reject(
                 &mut c,
-                "fifth_snapshot",
+                "seventeenth_snapshot",
                 "query_tasks",
                 args(json!({}), 100),
                 "resource_limit",
@@ -192,7 +204,7 @@ async fn ro2_boundary_sizes_and_snapshot_cap() {
             assert_eq!(again["total"], 100);
             record(
                 "ro2_cap",
-                json!({"case":f.case,"pid":c.child.id(),"active":4,"reusedAfterRejection":true}),
+                json!({"case":f.case,"pid":c.child.id(),"active":16,"reusedAfterRejection":true}),
             );
         }
         c.eof().await;

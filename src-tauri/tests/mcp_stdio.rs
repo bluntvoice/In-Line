@@ -323,15 +323,28 @@ async fn stdio_server_lists_and_calls_read_only_report_tools(
         json!([]),
         incremental.structured_content.as_ref().unwrap()["data"]["items"].clone(),
     );
-    // Original reader now owns report/history/calendar/query snapshots. This
-    // reproduces the initial harness failure's limit without weakening it;
-    // the same calendar business query above must still succeed on its sibling.
+    // Original reader already owns 4 snapshots (report/history/calendar/query).
+    // Fill the remaining 12 per-client slots (total 16), then verify the 17th hits resource_limit.
+    for extra in 1..=12 {
+        let within = client
+            .call_tool(
+                CallToolRequestParams::new("query_work_calendar").with_arguments(
+                    serde_json::from_value(json!({
+                        "startDate": "2026-08-08",
+                        "endDate": "2026-08-08",
+                        "timezoneOffsetMinutes": extra * 15
+                    }))?,
+                ),
+            )
+            .await?;
+        assert_eq!(within.is_error, Some(false));
+    }
     let limited = client.call_tool(CallToolRequestParams::new("query_work_calendar")
         .with_arguments(serde_json::from_value(json!({"startDate":"2026-08-08","endDate":"2026-08-08","timezoneOffsetMinutes":-120}))?)).await?;
     assert_eq!(limited.is_error, Some(true));
     p3a_fact(
         "query_work_calendar",
-        "four_snapshot_limit",
+        "per_client_snapshot_limit",
         json!("resource_limit"),
         limited.structured_content.as_ref().unwrap()["error"]["code"].clone(),
     );
