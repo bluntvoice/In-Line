@@ -382,6 +382,97 @@ async fn actual_importer_config_and_sidecar_verify_identity_intersection_scope_w
             .code,
         "revoked"
     );
+    // Run the real importer against a missing, isolated Antigravity config directory.
+    let agy_home = root.join("agy").join("config");
+    let command = std::path::Path::new(env!("CARGO_BIN_EXE_in-line-mcp"));
+    let agy = onboarding::prepare_at(
+        &security,
+        &security_root,
+        command,
+        PrepareArgs {
+            client: "antigravity".into(),
+            permissions: Permissions::default(),
+            scope: Scope {
+                departments: Some(vec!["法务部".into()]),
+                task_types: None,
+            },
+        },
+        chrono::Utc::now().timestamp(),
+    )
+    .unwrap();
+    let mut package = agy.package_id;
+    for step in 0..3 {
+        if step == 1 {
+            package = onboarding::reuse_at(
+                &security,
+                &security_root,
+                command,
+                &agy_home,
+                &agy.client_id,
+                chrono::Utc::now().timestamp(),
+            )
+            .unwrap()
+            .package_id;
+        } else if step == 2 {
+            package = onboarding::rotate_at(
+                &security,
+                &security_root,
+                command,
+                &agy.client_id,
+                chrono::Utc::now().timestamp(),
+            )
+            .unwrap()
+            .package_id;
+        }
+        let mut cmd = tokio::process::Command::new(command);
+        cmd.args(["--import-client", &package])
+            .env("IN_LINE_MCP_TEST_SECURITY_ROOT", &security_root)
+            .env("IN_LINE_MCP_TEST_AGY_CONFIG_DIR", &agy_home)
+            .env("IN_LINE_MCP_TEST_CODEX_HOME", &home)
+            .env(
+                "IN_LINE_MCP_TEST_HOST_EXE",
+                std::env::current_exe().unwrap(),
+            )
+            .kill_on_drop(true)
+            .creation_flags(0x08000000);
+        let output = tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output())
+            .await
+            .unwrap()
+            .unwrap();
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(
+            output.status.success(),
+            "AGY step {step}: {}",
+            result["error"]["code"]
+        );
+        assert!(output.stderr.is_empty());
+        let data = &result["data"];
+        assert_eq!(data["configurationVerified"], true);
+        assert_eq!(data["currentSessionVerified"], false);
+        assert_eq!(data["configurationChanged"], step != 1);
+        assert_eq!(data["sessionCredentialRefreshPrepared"], false);
+        assert_eq!(data["clientId"], agy.client_id);
+        assert_eq!(
+            data["permissions"],
+            json!({"regularRead":true,"fullRead":false,"write":false})
+        );
+        assert_eq!(data["scope"]["departments"], json!(["法务部"]));
+        assert_eq!(
+            data["authorizationRevision"],
+            security.view().unwrap().revision
+        );
+        let path = agy_home.join("mcp_config.json");
+        platform::Descriptor::new(false)
+            .unwrap()
+            .verify(&path)
+            .unwrap();
+        let saved: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let env = &saved["mcpServers"]["in_line"]["env"];
+        assert_eq!(env["IN_LINE_MCP_CLIENT_ID"], agy.client_id);
+        assert!(!String::from_utf8_lossy(&output.stdout)
+            .contains(env["IN_LINE_MCP_TOKEN"].as_str().unwrap()));
+        assert!(std::fs::read_to_string(home.join("config.toml")).unwrap() == config);
+    }
     drop(db);
     drop(security);
     let resolved = std::fs::canonicalize(&root).unwrap();

@@ -883,6 +883,66 @@ fn parent_scope_and_filtered_statistics_preserve_subtask_classification() {
 }
 
 #[test]
+fn read_only_client_can_query_eight_filters_then_request_weekly_summary() {
+    let (db, s, a, _) = fixture();
+    s.update_client(&a.client_id, Permissions::default(), Scope::default())
+        .unwrap();
+    let mut snapshots = std::collections::HashSet::new();
+    for i in 1..=8 {
+        db.save_task(input(&format!("合同审查{i}"), "A")).unwrap();
+    }
+    for i in 1..=8 {
+        let page = call(
+            &s,
+            &db,
+            &a,
+            "query_tasks",
+            json!({"filters":{"text":format!("合同审查{i}")}}),
+        );
+        assert!(snapshots.insert(page["meta"]["snapshotId"].as_str().unwrap().to_owned()));
+    }
+    let report = call(
+        &s,
+        &db,
+        &a,
+        "get_report_summary",
+        json!({"startDate":"2026-10-05","endDate":"2026-10-11","timezoneOffsetMinutes":480}),
+    );
+    assert!(report["statistics"]["summary"].is_object());
+}
+
+#[test]
+fn global_snapshot_limit_allows_32_across_clients() {
+    let (db, s, a, b) = fixture();
+    let third = s
+        .grant(Grant {
+            name: "周报查询".into(),
+            permissions: Permissions::default(),
+            scope: Scope::default(),
+        })
+        .unwrap();
+    let third = Credentials {
+        client_id: third.client_id,
+        token: third.token,
+    };
+    for client in [&a, &b] {
+        for i in 0..16 {
+            call(
+                &s,
+                &db,
+                client,
+                "query_tasks",
+                json!({"filters":{"text":format!("统计{i}")}}),
+            );
+        }
+    }
+    assert_eq!(
+        err(&s, &db, &third, "query_tasks", json!({})),
+        "resource_limit"
+    );
+}
+
+#[test]
 fn resource_caps_and_database_generation_changes_fail_closed() {
     let (db, s, a, _) = fixture();
     db.save_task(input("visible", "A")).unwrap();
@@ -895,6 +955,15 @@ fn resource_caps_and_database_generation_changes_fail_closed() {
         json!({"filters":{"statuses":["pending"]}}),
     ] {
         call(&s, &db, &a, "query_tasks", args);
+    }
+    for i in 4..16 {
+        call(
+            &s,
+            &db,
+            &a,
+            "query_tasks",
+            json!({"filters":{"text":format!("补充查询{i}")}}),
+        );
     }
     assert_eq!(
         err(&s, &db, &a, "query_tasks", json!({"projection":["title"]})),

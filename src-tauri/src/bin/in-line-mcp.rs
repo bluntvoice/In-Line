@@ -330,13 +330,11 @@ async fn main() {
                 run()
             } else if args.len() == 2 && args[0] == "--import-client" {
                 let run = async {
-                    in_line_lib::mcp::onboarding::require_authorization_available("codex")?;
                     let root = in_line_lib::mcp::platform::root()?;
                     in_line_lib::mcp::storage::require_import_ready(&root)?;
-                    let home = in_line_lib::mcp::codex_import::codex_home()?;
                     let report = in_line_lib::mcp::codex_import::import_at(
                         &root,
-                        &home,
+                        None,
                         &args[1],
                         chrono::Utc::now().timestamp(),
                     )

@@ -1058,12 +1058,18 @@ fn mcp_reuse_onboarding(
     id: String,
 ) -> Result<mcp::onboarding::Receipt, String> {
     mcp_local(&window)?;
-    mcp::onboarding::require_authorization_available("codex").map_err(mcp_error)?;
+    let view = security.view().map_err(mcp_error)?;
+    let kind = view
+        .clients
+        .iter()
+        .find(|c| c.id == id)
+        .and_then(|c| c.kind.as_deref())
+        .unwrap_or_default();
     mcp::onboarding::reuse_at(
         &security,
         &mcp::platform::root().map_err(mcp_error)?,
         &mcp_executable()?,
-        &mcp::codex_import::codex_home().map_err(mcp_error)?,
+        &mcp::codex_import::config_home(kind).map_err(mcp_error)?,
         &id,
         chrono::Utc::now().timestamp(),
     )
@@ -1092,7 +1098,6 @@ fn mcp_rotate_onboarding(
         )
         .map_err(mcp_error);
     }
-    mcp::onboarding::require_authorization_available("codex").map_err(mcp_error)?;
     mcp::onboarding::rotate_at(
         &security,
         &mcp::platform::root().map_err(mcp_error)?,

@@ -15,9 +15,9 @@ export const canPrepare=(preset:McpClientPreset|undefined,busy:boolean):boolean=
 export function groupMcpClients(clients:McpClient[]){
   return {active:clients.filter(c=>!c.revoked),revoked:clients.filter(c=>c.revoked)};
 }
-export const reusableMcpClients=(clients:McpClient[]):McpClient[]=>clients.filter(c=>c.kind==="codex"&&!c.revoked);
+export const reusableMcpClients=(clients:McpClient[],kind:"codex"|"antigravity"="codex"):McpClient[]=>clients.filter(c=>c.kind===kind&&!c.revoked);
 // A single identity may be suggested; several identities always need a choice.
-export const initialMcpIdentity=(clients:McpClient[]):string=>{const active=reusableMcpClients(clients);return active.length===1?active[0].id:active.length===0?"new":"";};
+export const initialMcpIdentity=(clients:McpClient[],kind:"codex"|"antigravity"="codex"):string=>{const active=reusableMcpClients(clients,kind);return active.length===1?active[0].id:active.length===0?"new":"";};
 // Store the receipt before touching the clipboard: a failed copy must reuse this grant.
 export async function prepareAndCopy(prepare:()=>Promise<McpReceipt>,remember:(receipt:McpReceipt)=>void,copy:(text:string)=>Promise<void>):Promise<void>{
   const receipt=await prepare();remember(receipt);await copy(receipt.prompt);

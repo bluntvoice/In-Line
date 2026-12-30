@@ -1,4 +1,6 @@
 #[cfg(windows)]
+mod antigravity_import;
+#[cfg(windows)]
 pub mod authorization_diagnostic;
 pub mod basis;
 pub mod build_identity;

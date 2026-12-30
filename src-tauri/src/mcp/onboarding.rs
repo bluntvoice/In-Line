@@ -26,21 +26,35 @@ pub struct ClientPreset {
     pub status: &'static str,
 }
 pub fn presets() -> Vec<ClientPreset> {
-    vec![ClientPreset {
-        id: "codex",
-        label: "Codex",
-        available: CODEX_CURRENT_SESSION_VERIFIED,
-        authorization_available: CODEX_AUTHORIZATION_AVAILABLE,
-        status: "自动接入验证中",
-    }]
+    vec![
+        ClientPreset {
+            id: "codex",
+            label: "Codex",
+            available: CODEX_CURRENT_SESSION_VERIFIED,
+            authorization_available: CODEX_AUTHORIZATION_AVAILABLE,
+            status: "自动接入验证中",
+        },
+        ClientPreset {
+            id: "antigravity",
+            label: "Antigravity (AGY)",
+            available: false,
+            authorization_available: true,
+            status: "自动接入验证中",
+        },
+    ]
 }
+
+fn authorization_preset(kind: &str) -> Result<ClientPreset, McpError> {
+    presets()
+        .into_iter()
+        .find(|p| p.id == kind && p.authorization_available)
+        .ok_or_else(|| McpError::new("onboarding_unavailable"))
+}
+
 /// Authorization and local import must be usable to perform the first real
-/// session verification. This does not attest that Codex reloaded its config.
+/// session verification. This does not attest that the host reloaded its config.
 pub fn require_authorization_available(client: &str) -> Result<(), McpError> {
-    if client != "codex" || !CODEX_AUTHORIZATION_AVAILABLE {
-        return Err(McpError::new("onboarding_unavailable"));
-    }
-    Ok(())
+    authorization_preset(client).map(|_| ())
 }
 pub fn require_available(client: &str) -> Result<(), McpError> {
     if client != "codex" || !CODEX_CURRENT_SESSION_VERIFIED {
@@ -202,7 +216,13 @@ fn prune(root: &Path, now: i64) -> Result<(), McpError> {
     }
     Ok(())
 }
-fn issue(root: &Path, command: &Path, issued: Issued, now: i64) -> Result<Receipt, McpError> {
+fn issue(
+    root: &Path,
+    command: &Path,
+    preset: &ClientPreset,
+    issued: Issued,
+    now: i64,
+) -> Result<Receipt, McpError> {
     validate_command(command)?;
     let home = root.join("onboarding");
     private_directory(&home)?;
@@ -213,7 +233,7 @@ fn issue(root: &Path, command: &Path, issued: Issued, now: i64) -> Result<Receip
     let ticket = Ticket {
         version: 1,
         package_id: id.clone(),
-        client: "codex".into(),
+        client: preset.id.into(),
         machine: platform::machine_id()?,
         sid: platform::user_sid()?,
         issued_at: now,
@@ -238,7 +258,8 @@ fn issue(root: &Path, command: &Path, issued: Issued, now: i64) -> Result<Receip
         command.to_string_lossy().replace('\'', "''"),
         id
     );
-    let prompt = format!("我已在 In-Line 中选择 Codex 并明确授予本次客户端权限。请在本机 PowerShell 仅执行以下接入命令（10分钟内有效、只执行一次）：\n{invocation}\n凭证由程序在本机处理。不要打开、复制、输出或上传接入包、配置或备份，不要将凭证放入启动参数或系统环境变量。不要改变授权、暂停设置或其他客户端配置。仅报告程序的脱敏 JSON 结果；configurationVerified 与 currentSessionVerified 必须分别判断。只有当前 Codex 会话实际调用 get_capabilities 并核对结果中的 clientId、权限及范围后，才可报告当前会话可用；不得用另起实例代替。若当前客户端无法自动重载，应如实报告尚未验证，不要求我手填或重连，不重复执行导入命令。");
+    let label = preset.label;
+    let prompt = format!("我已在 In-Line 中选择 {label} 并明确授予本次客户端权限。请在本机 PowerShell 仅执行以下接入命令（10分钟内有效、只执行一次）：\n{invocation}\n凭证由程序在本机处理。不要打开、复制、输出或上传接入包、配置或备份，不要将凭证放入启动参数或系统环境变量。不要改变授权、暂停设置或其他客户端配置。仅报告程序的脱敏 JSON 结果；configurationVerified 与 currentSessionVerified 必须分别判断。只有当前 {label} 会话实际调用 get_capabilities 并核对结果中的 clientId、权限及范围后，才可报告当前会话可用；不得用另起实例代替。若当前客户端无法自动重载，应如实报告尚未验证，不要求我手填或重连，不重复执行导入命令。");
     Ok(Receipt {
         package_id: id,
         client_id: issued.client_id,
@@ -267,20 +288,18 @@ pub fn prepare_at(
     if security.private_root() != root {
         return Err(McpError::new("security_unavailable"));
     }
-    if args.client != "codex" {
-        return Err(McpError::new("onboarding_unavailable"));
-    }
+    let preset = authorization_preset(&args.client)?;
     validate_command(command)?;
     let mut created = None;
     let result = security.grant_with(
         Grant {
-            name: "Codex".into(),
+            name: preset.label.into(),
             permissions: args.permissions,
             scope: args.scope,
         },
-        Some("codex"),
+        Some(preset.id),
         |issued| {
-            let receipt = issue(root, command, issued, now)?;
+            let receipt = issue(root, command, &preset, issued, now)?;
             created = Some(receipt.package_id.clone());
             Ok(receipt)
         },
@@ -316,7 +335,7 @@ pub fn reuse_at(
     let client = before
         .clients
         .iter()
-        .find(|c| c.id == id && c.kind.as_deref() == Some("codex"))
+        .find(|c| c.id == id)
         .ok_or_else(|| McpError::new("onboarding_unavailable"))?;
     if client.revoked {
         return Err(McpError::new("revoked"));
@@ -324,7 +343,8 @@ pub fn reuse_at(
     if before.paused {
         return Err(McpError::new("paused"));
     }
-    let credentials = super::codex_import::existing_credentials(home, command, id)?;
+    let preset = authorization_preset(client.kind.as_deref().unwrap_or_default())?;
+    let credentials = super::codex_import::existing_credentials(home, command, id, preset.id)?;
     let store = Security::read_at(root)?;
     if store.revision != before.revision {
         return Err(McpError::new("authorization_changed"));
@@ -340,6 +360,7 @@ pub fn reuse_at(
     let receipt = issue(
         root,
         command,
+        &preset,
         Issued {
             client_id: credentials.client_id,
             token: credentials.token,
@@ -369,18 +390,18 @@ pub fn rotate_at(
     if security.private_root() != root {
         return Err(McpError::new("security_unavailable"));
     }
-    if !security
-        .view()?
+    let view = security.view()?;
+    let kind = view
         .clients
         .iter()
-        .any(|client| client.id == id && client.kind.as_deref() == Some("codex") && !client.revoked)
-    {
-        return Err(McpError::new("onboarding_unavailable"));
-    }
+        .find(|c| c.id == id && !c.revoked)
+        .and_then(|c| c.kind.as_deref())
+        .ok_or_else(|| McpError::new("onboarding_unavailable"))?;
+    let preset = authorization_preset(kind)?;
     validate_command(command)?;
     let mut created = None;
     let result = security.rotate_with(id, |issued| {
-        let receipt = issue(root, command, issued, now)?;
+        let receipt = issue(root, command, &preset, issued, now)?;
         created = Some(receipt.package_id.clone());
         Ok(receipt)
     });
@@ -406,7 +427,7 @@ pub(crate) fn load_ticket(root: &Path, id: &str, now: i64) -> Result<(Ticket, Pa
         serde_json::from_slice(&bytes).map_err(|_| McpError::new("import_invalid"))?;
     if ticket.version != 1
         || ticket.package_id != id
-        || ticket.client != "codex"
+        || require_authorization_available(&ticket.client).is_err()
         || ticket.machine != platform::machine_id()?
         || ticket.sid != platform::user_sid()?
         || !valid_id(&ticket.credentials.client_id)
@@ -621,12 +642,15 @@ pub(crate) mod tests {
             self.root.join("security")
         }
         pub fn prepare(&self) -> Receipt {
+            self.prepare_for("codex")
+        }
+        pub fn prepare_for(&self, kind: &str) -> Receipt {
             prepare_at(
                 &self.security,
                 &self.security_root(),
                 &self.command,
                 PrepareArgs {
-                    client: "codex".into(),
+                    client: kind.into(),
                     permissions: Permissions::default(),
                     scope: Scope::default(),
                 },
@@ -828,6 +852,36 @@ pub(crate) mod tests {
             })
             .unwrap();
     }
+    #[test]
+    fn antigravity_ticket_is_host_bound_redacted_and_session_pending() {
+        let f = Fixture::new();
+        let presets = presets();
+        assert_eq!(presets[0].id, "codex");
+        let agy = &presets[1];
+        assert_eq!(agy.id, "antigravity");
+        assert_eq!(agy.label, "Antigravity (AGY)");
+        assert!(agy.authorization_available && !agy.available);
+        assert!(require_available(agy.id).is_err());
+        let receipt = f.prepare_for(agy.id);
+        let (ticket, _) = load_ticket(&f.security_root(), &receipt.package_id, 1000).unwrap();
+        assert_eq!(ticket.client, agy.id);
+        let state = f.security.view().unwrap();
+        assert_eq!(state.clients[0].kind.as_deref(), Some(agy.id));
+        assert_eq!(state.clients[0].name, agy.label);
+        for expected in [
+            agy.label,
+            "--import-client",
+            &receipt.package_id,
+            "configurationVerified",
+            "currentSessionVerified",
+            "get_capabilities",
+        ] {
+            assert!(receipt.prompt.contains(expected));
+        }
+        assert!(!receipt.prompt.contains("Codex"));
+        assert!(!receipt.prompt.contains(&ticket.credentials.token));
+    }
+
     #[test]
     fn production_gate_rejects_unverified_or_unknown_clients() {
         assert!(!presets()[0].available);

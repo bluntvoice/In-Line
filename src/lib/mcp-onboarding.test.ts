@@ -13,6 +13,16 @@ describe("existing MCP identity selection",()=>{
     expect(reusableMcpClients(clients).map(c=>c.id)).toEqual(["active"]);
     expect(initialMcpIdentity(clients)).toBe("active");
   });
+  it("recommends only active identities for the selected MCP host",()=>{
+    const clients=[client("C"),client("A","antigravity"),client("old","antigravity",true),client("shell","cli")];
+    expect(reusableMcpClients(clients,"antigravity").map(c=>c.id)).toEqual(["A"]);
+    expect(initialMcpIdentity(clients,"codex")).toBe("C");
+    expect(initialMcpIdentity(clients,"antigravity")).toBe("A");
+    expect(initialMcpIdentity([client("C")],"antigravity")).toBe("new");
+    clients.push(client("B","antigravity"));
+    expect(initialMcpIdentity(clients,"antigravity")).toBe("");
+    expect(initialMcpIdentity(clients)).toBe("C");
+  });
   it("requires disambiguation when more than one active identity exists",()=>{
     expect(initialMcpIdentity([client("A"),client("B")])).toBe("");
     expect(initialMcpIdentity([client("revoked","codex",true)])).toBe("new");

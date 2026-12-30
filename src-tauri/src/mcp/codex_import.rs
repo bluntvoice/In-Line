@@ -1,6 +1,7 @@
-//! Codex user configuration adapter. No shell, global environment edits, or desktop restart.
+//! Shared local import transaction and Codex configuration adapter. No shell, global environment edits, or desktop restart.
 use super::{
-    contract::{McpError, API_VERSION, TOOLS},
+    antigravity_import,
+    contract::{Credentials, McpError, API_VERSION, TOOLS},
     onboarding::{self, Ticket},
     platform,
     security::{Authorization, Security},
@@ -38,7 +39,29 @@ pub fn codex_home() -> Result<PathBuf, McpError> {
     // Verify the resolved directory, keeping reparse checks on all files below it.
     std::fs::canonicalize(home).map_err(|_| McpError::new("import_invalid"))
 }
-fn same_command(a: &str, b: &Path) -> bool {
+pub fn config_home(kind: &str) -> Result<PathBuf, McpError> {
+    onboarding::require_authorization_available(kind)?;
+    if kind == "antigravity" {
+        #[cfg(debug_assertions)]
+        if let Some(home) = std::env::var_os("IN_LINE_MCP_TEST_AGY_CONFIG_DIR") {
+            return Ok(home.into());
+        }
+        return dirs::home_dir()
+            .map(|home| home.join(".gemini").join("config"))
+            .ok_or_else(|| McpError::new("import_invalid"));
+    }
+    codex_home()
+}
+
+fn config_path(home: &Path, kind: &str) -> PathBuf {
+    home.join(if kind == "antigravity" {
+        "mcp_config.json"
+    } else {
+        "config.toml"
+    })
+}
+
+pub(super) fn same_command(a: &str, b: &Path) -> bool {
     let a = Path::new(a);
     if !a.is_absolute() || platform::check_path(a).is_err() {
         return false;
@@ -50,14 +73,15 @@ fn same_command(a: &str, b: &Path) -> bool {
         _ => false,
     }
 }
-fn configuration_conflict(reason: &str) -> McpError {
+pub(super) fn configuration_conflict(reason: &str) -> McpError {
     let mut error = McpError::new("import_conflict");
     // Reasons are static categories, never a user-controlled key, value or path.
     let detail = match reason {
         "command_mismatch" => "In-Line 启动路径与本次接入不一致",
         "unsupported_option" => "In-Line 服务项含尚未支持的配置字段，需先核对兼容性",
         "unexpected_arguments" => "启动参数非空或类型无效",
-        "server_disabled_or_invalid" => "服务已禁用或 enabled 类型无效",
+        "server_disabled_or_invalid" => "服务在客户端配置中处于禁用状态（enabled = false）或开关无效，请先在客户端重新启用 in_line 后再导入",
+        "agy_disabled_or_invalid" => "服务在客户端配置中处于禁用状态（disabled = true）或开关无效，请先在客户端重新启用 in_line 后再导入",
         "unsafe_environment" => "环境设置含未允许的变量或非字符串值",
         "invalid_tool_policy" => "工具审批或输出设置的类型或取值无效",
         "concurrent_change" => "读取期间配置发生变化",
@@ -336,10 +360,12 @@ pub(crate) fn existing_credentials(
     home: &Path,
     command: &Path,
     id: &str,
-) -> Result<super::contract::Credentials, McpError> {
+    kind: &str,
+) -> Result<Credentials, McpError> {
     let unavailable = || McpError::new("onboarding_credentials_unavailable");
     platform::check_path(home)?;
-    let path = home.join("config.toml");
+    let path = config_path(home, kind);
+    platform::check_path(&path)?;
     if !path.exists() {
         return Err(unavailable());
     }
@@ -347,7 +373,29 @@ pub(crate) fn existing_credentials(
         .verify(&path)
         .map_err(|_| unavailable())?;
     let original = read_config(&path)?.ok_or_else(unavailable)?;
-    let doc = std::str::from_utf8(&original)
+    let credentials = parsed_credentials(&original, command, kind)?;
+    if credentials.client_id != id
+        || !onboarding::valid_id(&credentials.client_id)
+        || !onboarding::valid_id(&credentials.token)
+    {
+        return Err(unavailable());
+    }
+    if read_config(&path)?.as_deref() != Some(original.as_slice()) {
+        return Err(configuration_conflict("concurrent_change"));
+    }
+    Ok(credentials)
+}
+
+fn parsed_credentials(
+    original: &[u8],
+    command: &Path,
+    kind: &str,
+) -> Result<Credentials, McpError> {
+    if kind == "antigravity" {
+        return antigravity_import::credentials(original, command);
+    }
+    let unavailable = || McpError::new("onboarding_credentials_unavailable");
+    let doc = std::str::from_utf8(original)
         .map_err(|_| unavailable())?
         .parse::<DocumentMut>()
         .map_err(|_| unavailable())?;
@@ -369,13 +417,7 @@ pub(crate) fn existing_credentials(
         .get("IN_LINE_MCP_TOKEN")
         .and_then(Item::as_str)
         .ok_or_else(unavailable)?;
-    if cid != id || !onboarding::valid_id(cid) || !onboarding::valid_id(token) {
-        return Err(unavailable());
-    }
-    if read_config(&path)?.as_deref() != Some(original.as_slice()) {
-        return Err(configuration_conflict("concurrent_change"));
-    }
-    Ok(super::contract::Credentials {
+    Ok(Credentials {
         client_id: cid.into(),
         token: token.into(),
     })
@@ -455,9 +497,14 @@ struct Backup {
 fn authorize(root: &Path, ticket: &Ticket) -> Result<Authorization, McpError> {
     let store = Security::read_at(root)?;
     if !store.clients.iter().any(|client| {
-        client.id == ticket.credentials.client_id && client.kind.as_deref() == Some("codex")
+        client.id == ticket.credentials.client_id
+            && client.kind.as_deref() == Some(ticket.client.as_str())
     }) {
-        return Err(McpError::new("import_authorization_missing"));
+        let mut error = McpError::new("import_authorization_missing");
+        if ticket.client == "antigravity" {
+            error.message = error.message.replace("Codex", "Antigravity (AGY)");
+        }
+        return Err(error);
     }
     store.authorize(&ticket.credentials)
 }
@@ -488,25 +535,16 @@ async fn verify_stdio(
     ticket: &Ticket,
     auth: &Authorization,
 ) -> Result<(), McpError> {
-    let doc = std::str::from_utf8(candidate)
-        .map_err(|_| McpError::new("import_invalid"))?
-        .parse::<DocumentMut>()
-        .map_err(|_| McpError::new("import_invalid"))?;
-    let env = &doc["mcp_servers"]["in_line"]["env"];
+    let credentials = parsed_credentials(candidate, &ticket.command, &ticket.client)?;
+    if credentials.client_id != ticket.credentials.client_id
+        || credentials.token != ticket.credentials.token
+    {
+        return Err(configuration_conflict("concurrent_change"));
+    }
     let mut command = tokio::process::Command::new(&ticket.command);
     command
-        .env(
-            "IN_LINE_MCP_CLIENT_ID",
-            env["IN_LINE_MCP_CLIENT_ID"]
-                .as_str()
-                .ok_or_else(|| McpError::new("import_invalid"))?,
-        )
-        .env(
-            "IN_LINE_MCP_TOKEN",
-            env["IN_LINE_MCP_TOKEN"]
-                .as_str()
-                .ok_or_else(|| McpError::new("import_invalid"))?,
-        )
+        .env("IN_LINE_MCP_CLIENT_ID", credentials.client_id)
+        .env("IN_LINE_MCP_TOKEN", credentials.token)
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
     #[cfg(windows)]
@@ -560,25 +598,41 @@ fn complete(dir: &Path, value: serde_json::Value) -> Result<(), McpError> {
     let _ = std::fs::remove_file(dir.join("ticket.dpapi"));
     Ok(())
 }
-/// Only isolated tests may call the core before the UI/client support gate passes.
+/// Resolve the host only after validating the ticket. Tests may inject a private directory.
 pub async fn import_at(
     root: &Path,
-    home: &Path,
+    home: Option<&Path>,
     id: &str,
     now: i64,
 ) -> Result<ImportReport, McpError> {
     let started = std::time::Instant::now();
     let (ticket, dir) = onboarding::load_ticket(root, id, now)?;
     let auth = authorize(root, &ticket)?;
+    let agy = ticket.client == "antigravity";
+    let resolved;
+    let home = match home {
+        Some(path) => path,
+        None => {
+            resolved = config_home(&ticket.client)?;
+            &resolved
+        }
+    };
+    if agy && !home.exists() {
+        onboarding::private_directory(home)?;
+    }
     let _lock = lock(home)?;
-    let path = home.join("config.toml");
+    let path = config_path(home, &ticket.client);
     let original = read_config(&path)?;
     let original_acl = if original.is_some() {
         Some(platform::Descriptor::capture(&path)?)
     } else {
         None
     };
-    let candidate = merge(original.as_deref().unwrap_or_default(), &ticket)?;
+    let candidate = if agy {
+        antigravity_import::merge(original.as_deref(), &ticket)?
+    } else {
+        merge(original.as_deref().unwrap_or_default(), &ticket)?
+    };
     if original.as_deref() == Some(candidate.as_slice()) {
         // A no-op must not preserve an already weakened credential-file ACL.
         // Reject before consuming the ticket; do not silently change the ACL.
@@ -614,6 +668,9 @@ pub async fn import_at(
             committed = true;
         }
         let written = read_config(&path)?.ok_or_else(|| McpError::new("import_in_doubt"))?;
+        if written != candidate {
+            return Err(configuration_conflict("concurrent_change"));
+        }
         tokio::time::timeout(
             std::time::Duration::from_secs(20),
             verify_stdio(root, &written, &ticket, &auth),
@@ -630,7 +687,12 @@ pub async fn import_at(
             return Err(McpError::new("import_in_doubt"));
         }
         platform::Descriptor::new(false)?.verify(&path)?;
-        let refreshed = super::runtime_credentials::publish(root, original.as_deref(), &ticket);
+        // Live credential refresh is bound to a verified Codex process only.
+        let refreshed = if agy {
+            Ok(false)
+        } else {
+            super::runtime_credentials::publish(root, original.as_deref(), &ticket)
+        };
         let (session_credential_refresh_prepared, session_credential_refresh_error) =
             match refreshed {
                 Ok(true) => (true, None),
@@ -683,11 +745,15 @@ pub async fn import_at(
             } else {
                 Err(McpError::new("import_in_doubt"))
             };
-            let error = if rollback.is_ok() {
-                error
-            } else {
-                McpError::new("import_in_doubt")
-            };
+            let error =
+                if agy && current != original && current.as_deref() != Some(candidate.as_slice()) {
+                    // A concurrent writer owns the new contents. Never roll back over them.
+                    configuration_conflict("concurrent_change")
+                } else if rollback.is_ok() {
+                    error
+                } else {
+                    McpError::new("import_in_doubt")
+                };
             complete(
                 &dir,
                 serde_json::json!({"status":"error","error":error,"configurationVerified":false,"currentSessionVerified":false,"rolledBack":rollback.is_ok()}),
@@ -701,6 +767,115 @@ pub async fn import_at(
 mod tests {
     use super::super::onboarding::tests::Fixture;
     use super::*;
+    #[test]
+    fn antigravity_create_preserve_reuse_and_rotate_same_identity() {
+        let f = Fixture::new();
+        let root = f.security_root();
+        let r = f.prepare_for("antigravity");
+        let (ticket, _) = onboarding::load_ticket(&root, &r.package_id, 1000).unwrap();
+        let path = f.home.join("mcp_config.json");
+        let first = antigravity_import::merge(None, &ticket).unwrap();
+        let no_servers = br#"{ "other": {"flag":true} } "#;
+        let created = antigravity_import::merge(Some(no_servers), &ticket).unwrap();
+        assert!(created.starts_with(&no_servers[..no_servers.len() - 2]));
+        let enabled =
+            serde_json::json!({"mcpServers":{"in_line":{"command":f.command,"disabled":false}}});
+        assert!(
+            antigravity_import::merge(Some(&serde_json::to_vec(&enabled).unwrap()), &ticket)
+                .is_ok()
+        );
+        install(&path, &first, &None).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_slice(&read_config(&path).unwrap().unwrap()).unwrap();
+        let entry = &json["mcpServers"]["in_line"];
+        assert_eq!(entry["command"], serde_json::json!(f.command));
+        assert_eq!(entry["args"], serde_json::json!([]));
+        assert!(entry["env"]["IN_LINE_MCP_TOKEN"] == ticket.credentials.token);
+        let original =
+            br#"{ "setting":1.200, "mcpServers":{ "other" : {"n":12345678901234567890123} } }"#;
+        let merged = antigravity_import::merge(Some(original), &ticket).unwrap();
+        assert!(merged.starts_with(&original[..original.len() - 3]));
+        install(&path, &merged, &Some(first)).unwrap();
+
+        let reused =
+            onboarding::reuse_at(&f.security, &root, &f.command, &f.home, &r.client_id, 1001)
+                .unwrap();
+        let (same, _) = onboarding::load_ticket(&root, &reused.package_id, 1001).unwrap();
+        assert_eq!(same.client, "antigravity");
+        assert!(same.credentials.token == ticket.credentials.token);
+        assert!(antigravity_import::merge(Some(&merged), &same).unwrap() == merged);
+        let rotated =
+            onboarding::rotate_at(&f.security, &root, &f.command, &r.client_id, 1002).unwrap();
+        let (next, _) = onboarding::load_ticket(&root, &rotated.package_id, 1002).unwrap();
+        assert_eq!(next.client, "antigravity");
+        assert_eq!(next.credentials.client_id, r.client_id);
+        assert!(next.credentials.token != ticket.credentials.token);
+        assert!(authorize(&root, &ticket).is_err());
+        authorize(&root, &next).unwrap();
+        let updated = antigravity_import::merge(Some(&merged), &next).unwrap();
+        assert!(updated.starts_with(&original[..original.len() - 3]));
+        install(&path, &updated, &Some(merged.clone())).unwrap();
+        assert!(
+            existing_credentials(&f.home, &f.command, &r.client_id, "antigravity")
+                .unwrap()
+                .token
+                == next.credentials.token
+        );
+        assert_eq!(
+            install(&path, original, &Some(merged)).unwrap_err().code,
+            "import_conflict"
+        );
+        assert!(std::fs::read(&path).unwrap() == updated);
+        assert_eq!(f.security.view().unwrap().clients.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn antigravity_rejects_conflicts_without_consuming_or_changing_config() {
+        let f = Fixture::new();
+        let root = f.security_root();
+        let r = f.prepare_for("antigravity");
+        let path = f.home.join("mcp_config.json");
+        let entry = |extra: serde_json::Value| {
+            let mut config = serde_json::json!({"command":f.command});
+            config
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::json!({"mcpServers":{"in_line":config}}).to_string()
+        };
+        for text in [
+            "".into(),
+            "{".into(),
+            "[]".into(),
+            "null".into(),
+            r#"{"mcpServers":false}"#.into(),
+            r#"{"mcpServers":{},"mcpServers":{}}"#.into(),
+            entry(serde_json::json!({"disabled":true})),
+            entry(serde_json::json!({"disabled":"false"})),
+            entry(serde_json::json!({"command":"other.exe"})),
+            entry(serde_json::json!({"args":["unexpected"]})),
+            entry(serde_json::json!({"env":{"PATH":"synthetic-secret"}})),
+            entry(serde_json::json!({"env":{"IN_LINE_MCP_TOKEN":42}})),
+            entry(serde_json::json!({"unknown":"synthetic-secret"})),
+        ] {
+            std::fs::write(&path, &text).unwrap();
+            let error = import_at(&root, Some(&f.home), &r.package_id, 1000)
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(error.code, "import_conflict");
+            if text.contains("disabled") {
+                assert!(error.message.contains("disabled = true"));
+                assert!(error
+                    .message
+                    .contains("请先在客户端重新启用 in_line 后再导入"));
+            }
+            assert!(!error.message.contains("synthetic-secret"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+            assert!(onboarding::load_ticket(&root, &r.package_id, 1000).is_ok());
+        }
+    }
+
     #[test]
     fn merge_keeps_safe_host_policy_and_unchanged_bytes_including_inline_env() {
         let f = Fixture::new();
@@ -951,7 +1126,7 @@ mod tests {
         let original = base.replace("[mcp_servers.in_line]\n", "[mcp_servers.in_line]\n# preserve approval\ndefault_tools_approval_mode = 'approve' # unchanged\n").replace(&ticket.credentials.token, "synthetic-prior-token");
         let path = f.home.join("config.toml");
         onboarding::write_private(&path, original.as_bytes()).unwrap();
-        let error = import_at(&f.security_root(), &f.home, &r.package_id, 1000)
+        let error = import_at(&f.security_root(), Some(&f.home), &r.package_id, 1000)
             .await
             .err()
             .unwrap();
@@ -980,7 +1155,7 @@ mod tests {
         let error = runtime
             .block_on(import_at(
                 &f.security_root(),
-                &f.home,
+                Some(&f.home),
                 &receipt.package_id,
                 1000,
             ))
@@ -1007,7 +1182,7 @@ mod tests {
             runtime
                 .block_on(import_at(
                     &f.security_root(),
-                    &f.home,
+                    Some(&f.home),
                     &receipt.package_id,
                     1000
                 ))
@@ -1046,7 +1221,14 @@ mod tests {
                 "[mcp_servers.in_line]\n",
                 &format!("[mcp_servers.in_line]\n{addition}"),
             );
-            assert!(merge(text.as_bytes(), &ticket).is_err());
+            let error = merge(text.as_bytes(), &ticket).unwrap_err();
+            assert_eq!(error.code, "import_conflict");
+            if addition.starts_with("enabled") {
+                assert!(error.message.contains("enabled = false"));
+                assert!(error
+                    .message
+                    .contains("请先在客户端重新启用 in_line 后再导入"));
+            }
         }
         assert!(merge(
             base.replace("args = []", "args = ['--unexpected']")
@@ -1084,7 +1266,7 @@ mod tests {
         let path = f.home.join("config.toml");
         let original = b"# original\nmodel='keep'\n";
         onboarding::write_private(&path, original).unwrap();
-        let e = import_at(&f.security_root(), &f.home, &r.package_id, 1000)
+        let e = import_at(&f.security_root(), Some(&f.home), &r.package_id, 1000)
             .await
             .err()
             .unwrap();
@@ -1099,7 +1281,7 @@ mod tests {
         assert!(result.contains("rolledBack"));
         assert!(!dir.join("ticket.dpapi").exists());
         assert_eq!(
-            import_at(&f.security_root(), &f.home, &r.package_id, 1000)
+            import_at(&f.security_root(), Some(&f.home), &r.package_id, 1000)
                 .await
                 .err()
                 .unwrap()
@@ -1130,7 +1312,7 @@ mod tests {
         let path = f.home.join("config.toml");
         let original = b"# preserved\nmodel='keep'\n";
         onboarding::write_private(&path, original).unwrap();
-        let error = import_at(&f.security_root(), &f.home, &r.package_id, 1000)
+        let error = import_at(&f.security_root(), Some(&f.home), &r.package_id, 1000)
             .await
             .err()
             .unwrap();
@@ -1158,7 +1340,7 @@ mod tests {
                 }
                 _ => f.security.pause(true).unwrap(),
             };
-            let e = import_at(&f.security_root(), &f.home, &r.package_id, 1000)
+            let e = import_at(&f.security_root(), Some(&f.home), &r.package_id, 1000)
                 .await
                 .err()
                 .unwrap();

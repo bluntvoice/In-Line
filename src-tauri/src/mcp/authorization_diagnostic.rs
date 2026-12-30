@@ -84,6 +84,7 @@ fn summary(store: &SecurityView, id: Option<&str>) -> StoreSummary {
                 kind: client.and_then(|c| c.kind.as_deref()).map(|kind| {
                     match kind {
                         "codex" => "codex",
+                        "antigravity" => "antigravity",
                         "cli" => "cli",
                         _ => "unknown",
                     }
@@ -267,6 +268,9 @@ mod tests {
         };
         let first = security.grant_with(grant(), Some("codex"), Ok).unwrap();
         let second = security.grant_with(grant(), Some("cli"), Ok).unwrap();
+        let agy = security
+            .grant_with(grant(), Some("antigravity"), Ok)
+            .unwrap();
         let before = std::fs::read(root.join("authorization.dpapi")).unwrap();
         let entries = || {
             let mut names: Vec<_> = std::fs::read_dir(&root)
@@ -282,6 +286,8 @@ mod tests {
         for forbidden in [
             &first.token,
             &second.token,
+            &agy.token,
+            &agy.client_id,
             &first.client_id,
             &second.client_id,
             "secret-name-marker",
@@ -290,7 +296,14 @@ mod tests {
         ] {
             assert!(!json.contains(forbidden));
         }
-        assert_eq!(report.disk.as_ref().unwrap().client_count, 2);
+        assert_eq!(report.disk.as_ref().unwrap().client_count, 3);
+        let selected = snapshot(&root, None, Some(&agy.client_id))
+            .unwrap()
+            .disk
+            .unwrap()
+            .selected_client
+            .unwrap();
+        assert_eq!(selected.kind.as_deref(), Some("antigravity"));
         assert_eq!(report.memory_matches_disk, Some(true));
         assert_eq!(
             report

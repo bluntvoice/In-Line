@@ -389,6 +389,7 @@ html[data-ui-font] body,html[data-ui-font] body :not(svg):not(svg *):not([data-s
 .mcp-tag{display:inline-block;padding:2px 9px;border-radius:999px;background:#e8f1ff;color:#0b3a82;font-size:13px;line-height:1.5;font-weight:600}
 .mcp-tag.authorized{background:#e5f6f0;color:#10654e}
 .mcp-tag.muted{background:#edf1f6;color:#526173}
+.mcp-manage-details> :not(summary)+*{margin-top:14px}
 .mcp-advanced{border-top:1px solid #e1e9f4;padding-top:14px}
 .mcp-advanced>details+details,.mcp-revoked-details,.mcp-security-setting details{margin-top:10px}
 .mcp-settings details{min-width:0;background:#fff;border:1px solid #dce5f1;border-radius:12px;padding:0 16px}

@@ -272,13 +272,13 @@ impl QueryState {
         {
             return Ok(id.clone());
         }
-        if self.snapshots.len() >= 16
+        if self.snapshots.len() >= 32
             || self
                 .snapshots
                 .values()
                 .filter(|s| s.client == client)
                 .count()
-                >= 4
+                >= 16
         {
             return Err(McpError::new("resource_limit"));
         }
