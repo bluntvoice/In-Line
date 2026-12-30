@@ -382,8 +382,22 @@ async fn actual_importer_config_and_sidecar_verify_identity_intersection_scope_w
             .code,
         "revoked"
     );
-    // Run the real importer against a missing, isolated Antigravity config directory.
+    // First create config under a migrated parent, then import via a junction on config itself.
     let agy_home = root.join("agy").join("config");
+    std::fs::create_dir(agy_home.parent().unwrap()).unwrap();
+    let junction = |name: &str, target: &std::path::Path| {
+        let link = root.join(name);
+        let output = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        link
+    };
+    let migrated_parent = junction(".gemini", agy_home.parent().unwrap());
+    let migrated_config = root.join("migrated-config");
     let command = std::path::Path::new(env!("CARGO_BIN_EXE_in-line-mcp"));
     let agy = onboarding::prepare_at(
         &security,
@@ -403,6 +417,7 @@ async fn actual_importer_config_and_sidecar_verify_identity_intersection_scope_w
     let mut package = agy.package_id;
     for step in 0..3 {
         if step == 1 {
+            junction("migrated-config", &agy_home);
             package = onboarding::reuse_at(
                 &security,
                 &security_root,
@@ -427,7 +442,14 @@ async fn actual_importer_config_and_sidecar_verify_identity_intersection_scope_w
         let mut cmd = tokio::process::Command::new(command);
         cmd.args(["--import-client", &package])
             .env("IN_LINE_MCP_TEST_SECURITY_ROOT", &security_root)
-            .env("IN_LINE_MCP_TEST_AGY_CONFIG_DIR", &agy_home)
+            .env(
+                "IN_LINE_MCP_TEST_AGY_CONFIG_DIR",
+                if step == 0 {
+                    migrated_parent.join("config")
+                } else {
+                    migrated_config.clone()
+                },
+            )
             .env("IN_LINE_MCP_TEST_CODEX_HOME", &home)
             .env(
                 "IN_LINE_MCP_TEST_HOST_EXE",
@@ -473,6 +495,8 @@ async fn actual_importer_config_and_sidecar_verify_identity_intersection_scope_w
             .contains(env["IN_LINE_MCP_TOKEN"].as_str().unwrap()));
         assert!(std::fs::read_to_string(home.join("config.toml")).unwrap() == config);
     }
+    std::fs::remove_dir(migrated_config).unwrap();
+    std::fs::remove_dir(migrated_parent).unwrap();
     drop(db);
     drop(security);
     let resolved = std::fs::canonicalize(&root).unwrap();

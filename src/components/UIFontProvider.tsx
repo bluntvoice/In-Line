@@ -23,9 +23,9 @@ export default function UIFontProvider({children}:{children:ReactNode}){
         if(!active||id!==request)return;
         // A temporary startup/read failure must not erase an already loaded
         // font or write a default selection back over the saved preference.
-        setState(current=>({...current,unavailable:true}));
         const delay=[150,500,1500][attempt];
         if(delay!==undefined)timer=setTimeout(()=>{if(active&&id===request)void refresh(attempt+1);},delay);
+        else setState(current=>({...current,unavailable:true}));
       }
     };
     void refresh();

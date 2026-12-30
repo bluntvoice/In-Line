@@ -44,13 +44,37 @@ pub fn config_home(kind: &str) -> Result<PathBuf, McpError> {
     if kind == "antigravity" {
         #[cfg(debug_assertions)]
         if let Some(home) = std::env::var_os("IN_LINE_MCP_TEST_AGY_CONFIG_DIR") {
-            return Ok(home.into());
+            return antigravity_home(Path::new(&home));
         }
-        return dirs::home_dir()
-            .map(|home| home.join(".gemini").join("config"))
-            .ok_or_else(|| McpError::new("import_invalid"));
+        let home = dirs::home_dir().ok_or_else(|| McpError::new("import_invalid"))?;
+        return antigravity_home(&home.join(".gemini").join("config"));
     }
     codex_home()
+}
+
+fn antigravity_home(dir: &Path) -> Result<PathBuf, McpError> {
+    // Resolve only the directory (or its nearest existing parent on first use).
+    // Never follow a reparse point on a config, lock or temporary file.
+    if dir.is_absolute() {
+        for parent in dir.ancestors() {
+            match std::fs::symlink_metadata(parent) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => break,
+                Ok(_) => {
+                    let mut physical = std::fs::canonicalize(parent)
+                        .map_err(|_| McpError::new("import_invalid"))?;
+                    if !physical.is_dir() {
+                        break;
+                    }
+                    if parent != dir {
+                        physical.push(dir.strip_prefix(parent).unwrap());
+                    }
+                    return Ok(physical);
+                }
+            }
+        }
+    }
+    Err(McpError::new("import_invalid"))
 }
 
 fn config_path(home: &Path, kind: &str) -> PathBuf {
@@ -827,6 +851,34 @@ mod tests {
         );
         assert!(std::fs::read(&path).unwrap() == updated);
         assert_eq!(f.security.view().unwrap().clients.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn antigravity_rejects_reparse_point_on_config_file() {
+        let f = Fixture::new();
+        let r = f.prepare_for("antigravity");
+        let home = antigravity_home(&f.home).unwrap();
+        let path = home.join("mcp_config.json");
+        let target = f.root.join("untouched.json");
+        std::fs::write(&target, b"{}").unwrap();
+        if let Err(e) = std::os::windows::fs::symlink_file(&target, &path) {
+            // Creating file symlinks requires a privilege on some Windows hosts.
+            // A junction at the same leaf must also fail the reparse check.
+            assert_eq!(e.raw_os_error(), Some(1314));
+            let output = std::process::Command::new("cmd.exe")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(f.home.join("mcp_config.json"))
+                .arg(f.security_root())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
+        let error = import_at(&f.security_root(), Some(&home), &r.package_id, 1000)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.code, "security_unavailable");
+        assert_eq!(std::fs::read(target).unwrap(), b"{}");
     }
 
     #[tokio::test]

@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { selectVersionChangelog } from "./version-changelog";
 
@@ -22,6 +23,25 @@ const source = [
 ].join("\r\n");
 
 describe("bundled version changelog", () => {
+  it("parses every user-facing 0.5.0 entry from the repository changelog", () => {
+    const markdown = readFileSync("CHANGELOG.md", "utf8");
+    const { blocks } = selectVersionChangelog(markdown, "0.5.0", "0.5.0");
+    const section = markdown.split("## [0.5.0]")[1].split(/^## /m)[0].trim();
+    const groups = ["新增", "优化", "修复"] as const;
+    const expected = groups.flatMap(group => {
+      const body = section.split(`### ${group}`)[1].split(/^### /m)[0].trim().split(/\r?\n/);
+      for (const line of body) expect(line).toMatch(new RegExp(`^- ${group} .+`));
+      return [
+        { kind: "heading", level: 3, content: [{ kind: "text", text: group }] },
+        {
+          kind: "list", start: null,
+          items: body.map(line => [{ kind: "paragraph", content: [{ kind: "text", text: line.slice(2) }] }]),
+        },
+      ];
+    });
+    expect(blocks).toEqual(expected);
+  });
+
   it("selects only the current version with semantic hierarchy, bold, breaks and nested lists", () => {
     expect(selectVersionChangelog(source, "0.5.0", "0.5.0")).toEqual({
       version: "0.5.0",

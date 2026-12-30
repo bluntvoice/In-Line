@@ -17,9 +17,9 @@ export default function UIScaleProvider({children}:{children:ReactNode}){
         if(active&&id===request.current)setState({scale,unavailable:false});
       }catch{
         if(!active||id!==request.current)return;
-        setState(current=>({...current,unavailable:true}));
         const delay=[150,500,1500][attempt];
         if(delay!==undefined)timer=setTimeout(()=>{if(active&&id===request.current)void refresh(attempt+1);},delay);
+        else setState(current=>({...current,unavailable:true}));
       }
     };
     void refresh();const off=api.onDataChanged(()=>void refresh());
