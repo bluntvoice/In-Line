@@ -48,6 +48,12 @@ describe("backup cleanup confirmation",()=>{
 });
 
 describe("backup ux",()=>{
+  it.each([".db",".db.gz",".DB.GZ"])("recognizes ordinary and protected %s files",extension=>{
+    const kinds=["auto","manual-2","before-restore","before-migration","import-3"];
+    expect(kinds.map(kind=>backupSource(backup("InLine-backup-20261218-103000-"+kind+extension))))
+      .toEqual(["自动","手动","恢复前保护","迁移前保护","导入"]);
+    expect(backupSource(backup("InLine-backup-20261218-103000-manual"+extension+".tmp"))).toBe("来源未知");
+  });
   it("accounts for all visible bytes without counting imports or protected copies as manual",()=>{
     const names=["auto","manual-2","before-restore","before-migration","import","legacy"];
     const backups=names.map(kind=>backup("InLine-backup-20261218-103000-"+kind+".db"));
@@ -80,7 +86,7 @@ describe("backup ux",()=>{
   it("translates sqlite invalid-database errors into actionable guidance",()=>{
     const guidance=backupFailureGuidance("file is not a database","import");
     expect(guidance.reason).toBe("所选文件不是有效的 In Line 数据库备份");
-    expect(guidance.recommendation).toContain("完整 .db 备份");
+    expect(guidance.recommendation).toContain("完整 .db 或 .db.gz 备份");
     expect(guidance.recommendation).toContain("-wal");
   });
 });

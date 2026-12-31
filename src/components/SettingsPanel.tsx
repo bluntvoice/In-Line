@@ -128,7 +128,7 @@ export default function SettingsPanel({backups,settings,isDatabaseEmpty,onChange
   };
   const importAndRestore=async()=>{
     try{
-      const selected=await open({multiple:false,directory:false,filters:[{name:"In Line 数据库备份",extensions:["db"]}]});
+      const selected=await open({multiple:false,directory:false,filters:[{name:"In Line 数据库备份",extensions:["db","gz"]}]});
       const path=Array.isArray(selected)?selected[0]:selected;
       if(!path)return;
       if(!await confirmAction(isDatabaseEmpty?"将校验所选备份并恢复到当前空数据库。恢复前仍会自动创建安全备份，是否继续？":"将校验所选备份并与当前数据安全合并：相同事项合并记录，不同内容保留为冲突事项，备份中的软件设置会覆盖当前设置。恢复前会自动备份当前数据，是否继续？","导入并恢复"))return;

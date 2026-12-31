@@ -265,6 +265,20 @@ mod tests {
     use super::*;
     use tokio::net::windows::named_pipe::ClientOptions;
 
+    #[cfg(target_env = "msvc")]
+    #[test]
+    fn consent_helper_embeds_visual_styles_and_dpi_manifest() {
+        assert!(HELPER.starts_with(b"MZ"));
+        for name in ["Microsoft.Windows.Common-Controls", "PerMonitorV2"] {
+            assert!(
+                HELPER
+                    .windows(name.len())
+                    .any(|bytes| bytes == name.as_bytes()),
+                "missing manifest entry: {name}"
+            );
+        }
+    }
+
     #[test]
     fn preparation_file_has_authority_only_during_the_live_lock() {
         let root = std::env::temp_dir().join(format!(

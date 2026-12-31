@@ -663,7 +663,7 @@ fn p4_backup_merge_translates_correction_ids_and_preserves_original_voided_histo
             sync_status: false,
         })
         .unwrap();
-    let imported = target.backup_dir.join("correction-source.db");
+    let imported = target.backup_dir.join("correction-source.db.gz");
     fs::copy(backup.path, &imported).unwrap();
     target
         .restore_backup(imported.to_string_lossy().into())

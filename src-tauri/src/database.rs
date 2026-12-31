@@ -1,4 +1,6 @@
 use crate::models::*;
+mod backup_files;
+use backup_files::*;
 mod backup_overview;
 pub(crate) use backup_overview::BackupOverview;
 #[cfg(windows)]
@@ -93,7 +95,8 @@ impl Database {
         Self::normalize_backup_names(&backup_dir)?;
         if existed && Self::schema_version(&connection)? < DATABASE_SCHEMA_VERSION {
             Self::check_integrity(&connection)?;
-            let backup = backup_dir.join(Self::backup_name("before-migration"));
+            let backup =
+                Self::available_backup_path(backup_dir.join(Self::backup_name("before-migration")));
             Self::backup_connection(&connection, &backup)?;
             #[cfg(windows)]
             {
@@ -102,8 +105,10 @@ impl Database {
                     .and_then(|sd| sd.apply(&backup))
                     .map_err(|e| e.message)?;
             }
-            let protected = Connection::open_with_flags(&backup, OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .map_err(display_error)?;
+            let verified = Staged::unpack(&backup, &backup_dir)?;
+            let protected =
+                Connection::open_with_flags(&verified.0, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .map_err(display_error)?;
             Self::check_integrity(&protected)?;
         }
         Self::migrate(&mut connection)?;
@@ -118,7 +123,7 @@ impl Database {
             .any(|entry| {
                 let name = entry.file_name().to_string_lossy().to_string();
                 name.starts_with(&format!("InLine-backup-{date_marker}"))
-                    && name.ends_with("-auto.db")
+                    && backup_stem(Path::new(&name)).is_some_and(|s| s.ends_with("-auto"))
             });
         let mut automatic = None;
         if !daily_exists {
@@ -2878,7 +2883,7 @@ impl Database {
 impl Database {
     fn backup_name(kind: &str) -> String {
         format!(
-            "InLine-backup-{}-{kind}.db",
+            "InLine-backup-{}-{kind}.db.gz",
             Local::now().format("%Y%m%d-%H%M%S")
         )
     }
@@ -2889,8 +2894,8 @@ impl Database {
             .filter_map(Result::ok)
             .map(|entry| entry.path())
             .filter(|path| {
-                path.extension()
-                    .is_some_and(|value| value.eq_ignore_ascii_case("db"))
+                is_backup_file_name(path)
+                    && fs::symlink_metadata(path).is_ok_and(|m| regular_backup_file(&m))
             })
             .collect::<Vec<_>>();
         for source in entries {
@@ -2916,10 +2921,11 @@ impl Database {
                 .map(chrono::DateTime::<Local>::from)
                 .unwrap_or_else(Local::now);
             let base = format!("InLine-backup-{}-{kind}", modified.format("%Y%m%d-%H%M%S"));
-            let mut target = root.join(format!("{base}.db"));
+            let extension = backup_suffix(&source);
+            let mut target = root.join(format!("{base}{extension}"));
             let mut suffix = 1;
             while target.exists() {
-                target = root.join(format!("{base}-{suffix}.db"));
+                target = root.join(format!("{base}-{suffix}{extension}"));
                 suffix += 1;
             }
             fs::rename(&source, target).map_err(display_error)?;
@@ -2932,10 +2938,7 @@ impl Database {
             .map_err(display_error)?
             .filter_map(Result::ok)
             .map(|entry| entry.path())
-            .filter(|path| {
-                path.file_name()
-                    .is_some_and(|name| name.to_string_lossy().ends_with("-auto.db"))
-            })
+            .filter(|path| backup_stem(path).is_some_and(|s| s.ends_with("-auto")))
             .collect::<Vec<_>>();
         files.sort_by_key(|path| fs::metadata(path).and_then(|value| value.modified()).ok());
         let remove = files.len().saturating_sub(keep);
@@ -2943,13 +2946,6 @@ impl Database {
             fs::remove_file(path).map_err(display_error)?;
         }
         Ok(())
-    }
-
-    fn backup_connection(connection: &Connection, path: &Path) -> Result<(), String> {
-        if path.exists() {
-            fs::remove_file(path).map_err(display_error)?;
-        }
-        Self::vacuum_into(connection, path)
     }
 
     fn vacuum_into(connection: &Connection, path: &Path) -> Result<(), String> {
@@ -2963,7 +2959,7 @@ impl Database {
         self.with_conn(|connection| {
             let path = self.unique_backup_path(safe);
             // A second writer may have taken this name. Never unlink its backup.
-            Self::vacuum_into(connection, &path)?;
+            Self::backup_connection(connection, &path)?;
             let info = backup_info(&path)?;
             self.note_backup(&info);
             Ok(info)
@@ -2971,21 +2967,18 @@ impl Database {
     }
 
     fn unique_backup_path(&self, kind: &str) -> PathBuf {
-        self.available_backup_path(self.backup_dir.join(Self::backup_name(kind)))
+        Self::available_backup_path(self.backup_dir.join(Self::backup_name(kind)))
     }
 
-    fn available_backup_path(&self, initial: PathBuf) -> PathBuf {
+    fn available_backup_path(initial: PathBuf) -> PathBuf {
         if !initial.exists() {
             return initial;
         }
-        let stem = initial
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
+        let stem = backup_stem(&initial).unwrap_or_default();
+        let extension = backup_suffix(&initial);
         let mut suffix = 2;
         loop {
-            let candidate = self.backup_dir.join(format!("{stem}-{suffix}.db"));
+            let candidate = initial.with_file_name(format!("{stem}-{suffix}{extension}"));
             if !candidate.exists() {
                 return candidate;
             }
@@ -2994,13 +2987,17 @@ impl Database {
     }
 
     fn validate_backup_file(path: &Path) -> Result<(), String> {
-        if !path.is_file()
-            || path
-                .extension()
-                .is_none_or(|value| !value.eq_ignore_ascii_case("db"))
-        {
-            return Err("请选择 .db 格式的 In Line 备份".into());
+        if !path.is_file() || !is_backup_file_name(path) {
+            return Err("请选择 .db 或 .db.gz 格式的 In Line 备份".into());
         }
+        if is_gzip_backup(path) {
+            let staged = Staged::unpack(path, &std::env::temp_dir())?;
+            return Self::validate_snapshot(&staged.0);
+        }
+        Self::validate_snapshot(path)
+    }
+
+    fn validate_snapshot(path: &Path) -> Result<(), String> {
         let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|_| "备份文件无法打开".to_string())?;
         let integrity: String = connection
@@ -3031,13 +3028,18 @@ impl Database {
     pub fn import_backup(&self, raw_path: String) -> Result<BackupInfo, String> {
         let source = fs::canonicalize(raw_path).map_err(|_| "找不到所选备份".to_string())?;
         Self::validate_backup_file(&source)?;
-        let target = self.unique_backup_path("import");
+        let mut initial = self.backup_dir.join(Self::backup_name("import"));
+        if !is_gzip_backup(&source) {
+            initial.set_extension("");
+        }
+        let target = Self::available_backup_path(initial);
+        let mut output = fs::File::create_new(&target).map_err(display_error)?;
         let copy_result = (|| -> Result<(), String> {
             let mut input = fs::File::open(&source).map_err(display_error)?;
-            let mut output = fs::File::create(&target).map_err(display_error)?;
             io::copy(&mut input, &mut output).map_err(display_error)?;
             output.sync_all().map_err(display_error)
         })();
+        drop(output);
         if let Err(error) = copy_result {
             let _ = fs::remove_file(&target);
             return Err(error);
@@ -3062,10 +3064,7 @@ impl Database {
         for directory in directories {
             for entry in fs::read_dir(directory).map_err(display_error)? {
                 let path = entry.map_err(display_error)?.path();
-                if path
-                    .extension()
-                    .is_none_or(|value| !value.eq_ignore_ascii_case("db"))
-                {
+                if !is_backup_file_name(&path) {
                     continue;
                 }
                 let metadata = fs::symlink_metadata(&path).map_err(display_error)?;
@@ -3129,9 +3128,7 @@ impl Database {
         }
         if (selected.parent() != Some(backup_root.as_path())
             && selected.parent() != Some(mcp_root.as_path()))
-            || selected
-                .extension()
-                .is_none_or(|value| !value.eq_ignore_ascii_case("db"))
+            || !is_backup_file_name(&selected)
         {
             return Err("只能删除 In Line 备份目录中的数据库文件".into());
         }
@@ -3141,23 +3138,15 @@ impl Database {
     pub fn restore_backup(&self, raw_path: String) -> Result<BackupMergeResult, String> {
         let selected = fs::canonicalize(&raw_path).map_err(|_| "找不到所选备份".to_string())?;
         let backup_root = fs::canonicalize(&self.backup_dir).map_err(display_error)?;
-        if !selected.starts_with(&backup_root)
-            || selected
-                .extension()
-                .is_none_or(|value| !value.eq_ignore_ascii_case("db"))
-        {
+        if !selected.starts_with(&backup_root) || !is_backup_file_name(&selected) {
             return Err("只能恢复 In Line 备份目录中的数据库文件".into());
         }
-        Self::validate_backup_file(&selected)?;
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(display_error)?
-            .as_nanos();
-        let staged = self.backup_dir.join(format!(".merge-source-{nonce}.tmp"));
-        fs::copy(&selected, &staged).map_err(display_error)?;
-        let merge_result = (|| -> Result<BackupMergeResult, String> {
-            let snapshot = contact_state::snapshot_identity(&staged)?;
-            let mut source = Self::connect(&staged)?;
+        let file = Staged::unpack(&selected, &self.backup_dir)?;
+        let staged = &file.0;
+        Self::validate_snapshot(staged)?;
+        {
+            let snapshot = contact_state::snapshot_identity(staged)?;
+            let mut source = Self::connect(staged)?;
             Self::migrate(&mut source)?;
             let mut source_tasks = load_all_tasks(&source)?;
             let source_by_id = source_tasks.iter().map(|task| (task.id, task)).collect();
@@ -3331,14 +3320,7 @@ impl Database {
             result.applied_settings = merge_settings(&source, &transaction)?;
             transaction.commit().map_err(display_error)?;
             Ok(result)
-        })();
-        let _ = fs::remove_file(&staged);
-        for suffix in ["-wal", "-shm"] {
-            let mut sidecar = staged.as_os_str().to_os_string();
-            sidecar.push(suffix);
-            let _ = fs::remove_file(PathBuf::from(sidecar));
         }
-        merge_result
     }
 }
 
@@ -4258,7 +4240,7 @@ mod tests {
             let path = db
                 .backup_dir
                 .join(format!("InLine-backup-{index:02}-{kind}.db"));
-            db.with_conn(|connection| Database::backup_connection(connection, &path))
+            db.with_conn(|connection| Database::vacuum_into(connection, &path))
                 .unwrap();
             fs::File::options()
                 .write(true)
@@ -4526,10 +4508,9 @@ mod tests {
         let backups = db.list_backups().unwrap();
         let before = backups
             .iter()
-            .find(|b| b.name.ends_with("before-migration.db"))
+            .find(|b| b.name.ends_with("before-migration.db.gz"))
             .unwrap();
-        let saved =
-            Connection::open_with_flags(&before.path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let saved = read_snapshot(&before.path);
         assert_eq!(Database::schema_version(&saved).unwrap(), 9);
         drop(saved);
         drop(db);
@@ -4562,7 +4543,11 @@ mod tests {
         target
             .set_setting("ticket_colors".into(), local.clone())
             .unwrap();
-        let corrupt_backup = Connection::open(&imported.path).unwrap();
+        let legacy = target.backup_dir.join("corrupt-colors.db");
+        let raw = Staged::unpack(Path::new(&imported.path), &target.backup_dir).unwrap();
+        fs::copy(&raw.0, &legacy).unwrap();
+        drop(raw);
+        let corrupt_backup = Connection::open(&legacy).unwrap();
         corrupt_backup
             .execute(
                 "UPDATE settings SET value='invalid' WHERE key='ticket_colors'",
@@ -4570,7 +4555,9 @@ mod tests {
             )
             .unwrap();
         drop(corrupt_backup);
-        target.restore_backup(imported.path).unwrap();
+        target
+            .restore_backup(legacy.to_string_lossy().into_owned())
+            .unwrap();
         assert_eq!(
             target.settings().unwrap().get("ticket_colors"),
             Some(&local)
@@ -5217,7 +5204,7 @@ mod tests {
             .iter()
             .find(|item| item.name.contains("before-migration"))
             .unwrap();
-        let saved = Connection::open(&migration.path).unwrap();
+        let saved = read_snapshot(&migration.path);
         #[cfg(windows)]
         crate::mcp::platform::Descriptor::new(false)
             .unwrap()
@@ -5413,7 +5400,9 @@ mod tests {
         let local = Database::open_at(root.join("inline.db")).unwrap();
         let task = local.save_task(sample("本地队列号优先")).unwrap();
         let snapshot = local.create_backup("manual").unwrap();
-        fs::copy(snapshot.path, root.join("source/inline.db")).unwrap();
+        let raw = Staged::unpack(Path::new(&snapshot.path), &root).unwrap();
+        fs::copy(&raw.0, root.join("source/inline.db")).unwrap();
+        drop(raw);
         let source = Database::open_at(root.join("source/inline.db")).unwrap();
         source.process_round(task.id).unwrap();
         source
@@ -5854,7 +5843,7 @@ mod tests {
         assert!(db.backup_directory().is_dir());
         let backup = db.create_backup("manual").unwrap();
         assert!(backup.name.starts_with("InLine-backup-"));
-        assert!(backup.name.ends_with("-manual.db"));
+        assert!(backup.name.ends_with("-manual.db.gz"));
         db.delete_backup(backup.path).unwrap();
         drop(db);
         let _ = fs::remove_dir_all(root);
@@ -5885,7 +5874,7 @@ mod tests {
             listed.first().map(|backup| backup.path.as_str()),
             Some(imported.path.as_str())
         );
-        assert!(imported.name.ends_with("-import.db"));
+        assert!(imported.name.ends_with("-import.db.gz"));
 
         drop(source);
         drop(target);

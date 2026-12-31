@@ -7,6 +7,7 @@
   border-radius:14px;background:#fff;line-height:1.65;overflow-wrap:anywhere
 }
 .about-changelog h2{margin:0 0 .55em;font-size:1.35em}
+.about-changelog.remote-changelog{background:#f4f9ff;border-color:#b6d4f4;max-height:45vh;overflow:auto}
 .about-changelog h3{margin:1em 0 .35em;font-size:1.12em}
 .about-changelog :is(h4,h5,h6){margin:.85em 0 .3em;font-size:1em}
 .about-changelog p{margin:0 0 .7em}

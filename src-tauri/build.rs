@@ -24,6 +24,7 @@ fn main() {
 fn build_maintenance_consent(target: &str) {
     let source = "windows/maintenance-consent.rs";
     println!("cargo:rerun-if-changed={source}");
+    println!("cargo:rerun-if-changed=windows/maintenance-consent.manifest");
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
     let rustc = std::env::var_os("RUSTC").expect("Cargo RUSTC");
     let mut compile = std::process::Command::new(rustc);
@@ -39,7 +40,16 @@ fn build_maintenance_consent(target: &str) {
         source,
     ]);
     if target.ends_with("-msvc") {
-        compile.args(["-C", "link-arg=/Brepro", "-C", "link-arg=/DEBUG:NONE"]);
+        compile.args([
+            "-C",
+            "link-arg=/Brepro",
+            "-C",
+            "link-arg=/DEBUG:NONE",
+            "-C",
+            "link-arg=/MANIFEST:EMBED",
+            "-C",
+            "link-arg=/MANIFESTINPUT:windows/maintenance-consent.manifest",
+        ]);
     }
     let status = compile
         .arg("-o")

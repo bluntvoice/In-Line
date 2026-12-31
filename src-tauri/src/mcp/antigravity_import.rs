@@ -9,39 +9,53 @@ use serde::Deserializer;
 use serde_json::{value::RawValue, Value};
 use std::{collections::BTreeMap, path::Path};
 
-fn conflict() -> McpError {
-    McpError::new("import_conflict")
+fn document(bytes: &[u8]) -> Result<(&str, Fields<'_>), McpError> {
+    let text =
+        std::str::from_utf8(bytes).map_err(|_| configuration_conflict("json_invalid_utf8"))?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let text = if text.trim().is_empty() { "{}" } else { text };
+    // Validate the entire document, including strings in unrelated raw values.
+    serde_json::from_str::<Value>(text)
+        .map_err(|_| configuration_conflict("json_syntax_invalid"))?;
+    Ok((text, fields(text, "json_structure_invalid")?))
 }
 
 // Borrow the exact value spans. Reject duplicate decoded keys instead of
 // silently letting one service (or credential) shadow another.
 type Fields<'a> = BTreeMap<String, &'a RawValue>;
-fn fields(source: &str) -> Result<Fields<'_>, McpError> {
+fn fields<'a>(source: &'a str, invalid: &'static str) -> Result<Fields<'a>, McpError> {
     struct Object;
     impl<'de> Visitor<'de> for Object {
-        type Value = Fields<'de>;
+        type Value = (Fields<'de>, bool);
         fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
             f.write_str("JSON object")
         }
         fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
             let mut result = Fields::new();
+            let mut duplicate = false;
             while let Some((key, value)) = map.next_entry()? {
-                if result.insert(key, value).is_some() {
-                    return Err(serde::de::Error::custom("duplicate key"));
-                }
+                duplicate |= result.insert(key, value).is_some();
             }
-            Ok(result)
+            Ok((result, duplicate))
         }
     }
     let mut parser = serde_json::Deserializer::from_str(source);
-    let result = parser.deserialize_map(Object).map_err(|_| conflict())?;
-    parser.end().map_err(|_| conflict())?;
+    let (result, duplicate) = parser
+        .deserialize_map(Object)
+        .map_err(|_| configuration_conflict(invalid))?;
+    parser
+        .end()
+        .map_err(|_| configuration_conflict("json_syntax_invalid"))?;
+    if duplicate {
+        return Err(configuration_conflict("json_duplicate_key"));
+    }
     Ok(result)
 }
 
 fn validate(entry: &RawValue, command: &Path) -> Result<Option<Credentials>, McpError> {
-    let keys = fields(entry.get())?;
-    let config: Value = serde_json::from_str(entry.get()).map_err(|_| conflict())?;
+    let keys = fields(entry.get(), "json_entry_invalid")?;
+    let config: Value = serde_json::from_str(entry.get())
+        .map_err(|_| configuration_conflict("json_syntax_invalid"))?;
     if config
         .get("disabled")
         .is_some_and(|v| v.as_bool() != Some(false))
@@ -67,7 +81,7 @@ fn validate(entry: &RawValue, command: &Path) -> Result<Option<Credentials>, Mcp
         return Err(configuration_conflict("unexpected_arguments"));
     }
     if let Some(env) = keys.get("env") {
-        let env = fields(env.get())?;
+        let env = fields(env.get(), "unsafe_environment")?;
         if env.keys().any(|key| {
             !matches!(key.as_str(), "IN_LINE_MCP_CLIENT_ID" | "IN_LINE_MCP_TOKEN")
                 || !config["env"][key].is_string()
@@ -86,17 +100,18 @@ fn validate(entry: &RawValue, command: &Path) -> Result<Option<Credentials>, Mcp
 }
 
 pub(super) fn credentials(bytes: &[u8], command: &Path) -> Result<Credentials, McpError> {
-    let text = std::str::from_utf8(bytes).map_err(|_| conflict())?;
-    let root = fields(text)?;
-    let servers = fields(root.get("mcpServers").ok_or_else(conflict)?.get())?;
-    validate(servers.get("in_line").ok_or_else(conflict)?, command)?.ok_or_else(conflict)
+    let (_, root) = document(bytes)?;
+    let missing = || configuration_conflict("missing_credentials");
+    let raw = root
+        .get("mcpServers")
+        .filter(|v| v.get() != "null")
+        .ok_or_else(missing)?;
+    let servers = fields(raw.get(), "json_structure_invalid")?;
+    validate(servers.get("in_line").ok_or_else(missing)?, command)?.ok_or_else(missing)
 }
 
 pub(super) fn merge(original: Option<&[u8]>, ticket: &Ticket) -> Result<Vec<u8>, McpError> {
-    let text = std::str::from_utf8(original.unwrap_or(b"{}")).map_err(|_| conflict())?;
-    // Validate the entire document, including strings in unrelated raw values.
-    serde_json::from_str::<Value>(text).map_err(|_| conflict())?;
-    let root = fields(text)?;
+    let (text, root) = document(original.unwrap_or_default())?;
     let entry = serde_json::json!({
         "command": ticket.command,
         "args": [],
@@ -106,31 +121,40 @@ pub(super) fn merge(original: Option<&[u8]>, ticket: &Ticket) -> Result<Vec<u8>,
         }
     });
     let mut result = text.to_owned();
-    if let Some(raw) = root.get("mcpServers") {
-        let servers = fields(raw.get())?;
-        if let Some(old) = servers.get("in_line") {
-            if validate(old, &ticket.command)?.is_some_and(|c| {
-                c.client_id == ticket.credentials.client_id && c.token == ticket.credentials.token
-            }) {
-                return Ok(text.as_bytes().to_vec());
-            }
-            // RawValue borrows a contiguous substring of the original input.
-            let start = old.get().as_ptr() as usize - text.as_ptr() as usize;
-            result.replace_range(start..start + old.get().len(), &entry.to_string());
-        } else {
-            let end = raw.get().as_ptr() as usize - text.as_ptr() as usize + raw.get().len() - 1;
-            let comma = if servers.is_empty() { "" } else { "," };
-            result.insert_str(end, &format!(r#"{comma}"in_line":{entry}"#));
+    // Each RawValue borrows a contiguous substring of the BOM-free input.
+    let span = |raw: &RawValue| {
+        let start = raw.get().as_ptr() as usize - text.as_ptr() as usize;
+        start..start + raw.get().len()
+    };
+    match root.get("mcpServers") {
+        Some(raw) if raw.get() == "null" => {
+            result.replace_range(span(raw), &format!(r#"{{"in_line":{entry}}}"#));
         }
-    } else {
-        let comma = if root.is_empty() { "" } else { "," };
-        result.insert_str(
-            text.trim_end().len() - 1,
-            &format!(r#"{comma}"mcpServers":{{"in_line":{entry}}}"#),
-        );
+        Some(raw) => {
+            let servers = fields(raw.get(), "json_structure_invalid")?;
+            if let Some(old) = servers.get("in_line") {
+                if !validate(old, &ticket.command)?.is_some_and(|c| {
+                    c.client_id == ticket.credentials.client_id
+                        && c.token == ticket.credentials.token
+                }) {
+                    result.replace_range(span(old), &entry.to_string());
+                }
+            } else {
+                let end = span(raw).end - 1;
+                let comma = if servers.is_empty() { "" } else { "," };
+                result.insert_str(end, &format!(r#"{comma}"in_line":{entry}"#));
+            }
+        }
+        None => {
+            let comma = if root.is_empty() { "" } else { "," };
+            result.insert_str(
+                text.trim_end().len() - 1,
+                &format!(r#"{comma}"mcpServers":{{"in_line":{entry}}}"#),
+            );
+        }
     }
     if result.len() > 1024 * 1024 {
-        return Err(conflict());
+        return Err(configuration_conflict("config_too_large"));
     }
     credentials(result.as_bytes(), &ticket.command)?;
     Ok(result.into_bytes())

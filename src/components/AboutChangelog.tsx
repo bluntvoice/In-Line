@@ -1,4 +1,5 @@
 import { Fragment } from "react";
+import { parseRemoteChangelog } from "../lib/remote-changelog";
 import type { ChangelogBlock, ChangelogInline } from "../lib/version-changelog";
 
 function InlineText({ content }: { content: ChangelogInline[] }) {
@@ -19,6 +20,14 @@ function ChangelogBlocks({ blocks }: { blocks: ChangelogBlock[] }) {
     const items = block.items.map((item, itemIndex) => <li key={itemIndex}><ChangelogBlocks blocks={item}/></li>);
     return block.start === null ? <ul key={index}>{items}</ul> : <ol key={index} start={block.start}>{items}</ol>;
   });
+}
+
+export function RemoteChangelog({ remoteVersion, releaseNotes }: { remoteVersion: string; releaseNotes?: string | null }) {
+  const blocks = parseRemoteChangelog(releaseNotes);
+  return <section className="about-changelog remote-changelog" aria-labelledby="remote-changelog-heading">
+    <h2 id="remote-changelog-heading">发现新版本 v{remoteVersion} · 更新日志</h2>
+    {blocks.length ? <ChangelogBlocks blocks={blocks}/> : <p>该版本暂未提供更新说明。</p>}
+  </section>;
 }
 
 export default function AboutChangelog({ version }: { version: string }) {

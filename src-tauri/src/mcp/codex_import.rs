@@ -97,10 +97,20 @@ pub(super) fn same_command(a: &str, b: &Path) -> bool {
         _ => false,
     }
 }
-pub(super) fn configuration_conflict(reason: &str) -> McpError {
+pub(super) fn configuration_conflict(reason: &'static str) -> McpError {
     let mut error = McpError::new("import_conflict");
     // Reasons are static categories, never a user-controlled key, value or path.
     let detail = match reason {
+        "json_invalid_utf8" => "配置文件不是有效的 UTF-8 文本",
+        "json_syntax_invalid" => "配置文件不是标准 JSON（如含注释、尾随逗号或语法错误）",
+        "json_duplicate_key" => "配置文件存在重复键",
+        "json_structure_invalid" => "配置根节点或 mcpServers 结构不是有效 JSON 对象",
+        "json_entry_invalid" => "In-Line 服务项不是有效 JSON 对象",
+        "missing_credentials" => "配置中缺少 In-Line 服务项或完整凭证",
+        "config_too_large" => "配置文件超过 1 MiB 上限",
+        "config_lock_conflict" => "配置目录导入锁被占用或权限不符合要求",
+        "config_read_failed" => "无法读取客户端配置文件或文件状态异常",
+        "config_write_failed" => "无法创建客户端配置文件，请检查目录权限或文件占用",
         "command_mismatch" => "In-Line 启动路径与本次接入不一致",
         "unsupported_option" => "In-Line 服务项含尚未支持的配置字段，需先核对兼容性",
         "unexpected_arguments" => "启动参数非空或类型无效",
@@ -456,26 +466,28 @@ fn lock(home: &Path) -> Result<std::fs::File, McpError> {
     use std::os::windows::fs::OpenOptionsExt;
     let path = home.join(".in-line-import.lock");
     platform::check_path(&path)?;
+    let conflict = || configuration_conflict("config_lock_conflict");
     if path.exists() {
         platform::Descriptor::new(false)?
             .verify(&path)
-            .map_err(|_| McpError::new("import_conflict"))?;
+            .map_err(|_| conflict())?;
     } else {
-        onboarding::write_private(&path, b"")?;
+        onboarding::write_private(&path, b"").map_err(|e| {
+            if e.code == "import_conflict" {
+                conflict()
+            } else {
+                e
+            }
+        })?;
     }
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .share_mode(0)
         .open(&path)
-        .map_err(|_| McpError::new("import_conflict"))?;
-    if file
-        .metadata()
-        .map_err(|_| McpError::new("import_conflict"))?
-        .len()
-        != 0
-    {
-        return Err(McpError::new("import_conflict"));
+        .map_err(|_| conflict())?;
+    if file.metadata().map_err(|_| conflict())?.len() != 0 {
+        return Err(conflict());
     }
     Ok(file)
 }
@@ -483,28 +495,44 @@ fn read_config(path: &Path) -> Result<Option<Vec<u8>>, McpError> {
     platform::check_path(path)?;
     match std::fs::metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Ok(m) if m.is_file() && m.len() <= 1024 * 1024 => {
-            let bytes = std::fs::read(path).map_err(|_| McpError::new("import_conflict"))?;
+        Ok(m) if m.is_file() && m.len() > 1024 * 1024 => {
+            Err(configuration_conflict("config_too_large"))
+        }
+        Ok(m) if m.is_file() => {
+            let bytes =
+                std::fs::read(path).map_err(|_| configuration_conflict("config_read_failed"))?;
             if bytes.len() > 1024 * 1024 {
-                return Err(McpError::new("import_conflict"));
+                return Err(configuration_conflict("config_too_large"));
             }
             Ok(Some(bytes))
         }
-        _ => Err(McpError::new("import_conflict")),
+        _ => Err(configuration_conflict("config_read_failed")),
     }
 }
 fn install(path: &Path, bytes: &[u8], original: &Option<Vec<u8>>) -> Result<(), McpError> {
     let temp = path.with_file_name(format!(".in-line-{}.tmp", platform::random_secret()?));
     let result = (|| {
-        onboarding::write_private(&temp, bytes)?;
+        onboarding::write_private(&temp, bytes).map_err(|e| {
+            if e.code == "import_conflict" {
+                configuration_conflict("config_write_failed")
+            } else {
+                e
+            }
+        })?;
         if read_config(path)? != *original {
-            return Err(McpError::new("import_conflict"));
+            return Err(configuration_conflict("concurrent_change"));
         }
         if original.is_some() {
             platform::atomic_replace(&temp, path)?;
         } else {
             // rename is non-overwriting on Windows: another creator cannot be overwritten.
-            std::fs::rename(&temp, path).map_err(|_| McpError::new("import_conflict"))?;
+            std::fs::rename(&temp, path).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    configuration_conflict("concurrent_change")
+                } else {
+                    configuration_conflict("config_write_failed")
+                }
+            })?;
         }
         if read_config(path)?.as_deref() != Some(bytes) {
             return Err(McpError::new("import_in_doubt"));
@@ -853,6 +881,84 @@ mod tests {
         assert_eq!(f.security.view().unwrap().clients.len(), 1);
     }
 
+    #[test]
+    fn antigravity_bom_preserves_siblings_and_allows_identity_reuse() {
+        let f = Fixture::new();
+        let root = f.security_root();
+        let r = f.prepare_for("antigravity");
+        let (ticket, _) = onboarding::load_ticket(&root, &r.package_id, 1000).unwrap();
+        let prefix = "{\r\n  \"设置\" : 1.200, \"mcpServers\": { \"other\" : {\"n\":1e+02} ";
+        let suffix = "}, \"tail\" : [ 1 ]\r\n}\r\n";
+        let source = format!("\u{feff}{prefix}{suffix}");
+        let merged = antigravity_import::merge(Some(source.as_bytes()), &ticket).unwrap();
+        assert!(merged.starts_with(prefix.as_bytes()) && merged.ends_with(suffix.as_bytes()));
+        let with_bom = [b"\xef\xbb\xbf".as_slice(), &merged].concat();
+        onboarding::write_private(&f.home.join("mcp_config.json"), &with_bom).unwrap();
+        let reused =
+            onboarding::reuse_at(&f.security, &root, &f.command, &f.home, &r.client_id, 1001)
+                .unwrap();
+        let (same, _) = onboarding::load_ticket(&root, &reused.package_id, 1001).unwrap();
+        assert!(same.credentials.token == ticket.credentials.token);
+        assert!(antigravity_import::merge(Some(&with_bom), &same).unwrap() == merged);
+    }
+
+    #[test]
+    fn antigravity_empty_and_null_servers_create_only_the_managed_entry() {
+        let f = Fixture::new();
+        let r = f.prepare_for("antigravity");
+        let (ticket, _) = onboarding::load_ticket(&f.security_root(), &r.package_id, 1000).unwrap();
+        let empty = antigravity_import::merge(Some(b"{}"), &ticket).unwrap();
+        for source in ["", " \r\n\t", "\u{feff}", "\u{feff} \r\n"] {
+            assert!(antigravity_import::merge(Some(source.as_bytes()), &ticket).unwrap() == empty);
+        }
+        let source = br#"{"mcpServers": null, "other": 1}"#;
+        let merged = antigravity_import::merge(Some(source), &ticket).unwrap();
+        assert!(merged.starts_with(br#"{"mcpServers": {"in_line":"#));
+        assert!(merged.ends_with(br#"}, "other": 1}"#));
+        let parsed: serde_json::Value = serde_json::from_slice(&merged).unwrap();
+        assert!(
+            parsed["mcpServers"]["in_line"]["env"]["IN_LINE_MCP_TOKEN"] == ticket.credentials.token
+        );
+    }
+
+    #[test]
+    fn antigravity_json_conflicts_are_static_and_redacted() {
+        let f = Fixture::new();
+        let r = f.prepare_for("antigravity");
+        let (ticket, _) = onboarding::load_ticket(&f.security_root(), &r.package_id, 1000).unwrap();
+        let syntax = "配置文件不是标准 JSON（如含注释、尾随逗号或语法错误）";
+        let duplicate = "配置文件存在重复键";
+        let structure = "配置根节点或 mcpServers 结构不是有效 JSON 对象";
+        let command = serde_json::json!(f.command);
+        let env = format!(
+            r#"{{"mcpServers":{{"in_line":{{"command":{command},"env":{{"IN_LINE_MCP_TOKEN":"secret","IN_LINE_MCP_TOKEN":"other"}}}}}}}}"#
+        );
+        let oversized = format!(r#"{{"private":"{}"}}"#, "x".repeat(1024 * 1024 - 20));
+        let cases: &[(&[u8], &str)] = &[
+            (b"\xff", "配置文件不是有效的 UTF-8 文本"),
+            (br#"{/*private*/"key":"secret"}"#, syntax),
+            (br#"{"private":"secret",}"#, syntax),
+            (br#"{"private":"secret","priv\u0061te":1}"#, duplicate),
+            (br#"{"mcpServers":{"private":1,"private":2}}"#, duplicate),
+            (
+                br#"{"mcpServers":{"in_line":{"command":"secret","command":1}}}"#,
+                duplicate,
+            ),
+            (env.as_bytes(), duplicate),
+            (br#"["secret"]"#, structure),
+            (br#"{"mcpServers":"secret"}"#, structure),
+            (oversized.as_bytes(), "配置文件超过 1 MiB 上限"),
+        ];
+        for &(source, reason) in cases {
+            let error = antigravity_import::merge(Some(source), &ticket).unwrap_err();
+            assert_eq!(error.code, "import_conflict");
+            assert_eq!(
+                error.message,
+                format!("客户端配置冲突或发生变化，未覆盖其他配置（{reason}）")
+            );
+        }
+    }
+
     #[tokio::test]
     async fn antigravity_rejects_reparse_point_on_config_file() {
         let f = Fixture::new();
@@ -896,7 +1002,6 @@ mod tests {
             serde_json::json!({"mcpServers":{"in_line":config}}).to_string()
         };
         for text in [
-            "".into(),
             "{".into(),
             "[]".into(),
             "null".into(),
@@ -1292,20 +1397,32 @@ mod tests {
     #[test]
     fn detects_concurrent_config_change_and_lock_is_reusable_after_release() {
         let f = Fixture::new();
+        let invalid = read_config(&f.home).unwrap_err();
+        assert_eq!(invalid.code, "import_conflict");
+        assert!(invalid
+            .message
+            .ends_with("（无法读取客户端配置文件或文件状态异常）"));
         let path = f.home.join("config.toml");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(1024 * 1024 + 1)
+            .unwrap();
+        let large = read_config(&path).unwrap_err();
+        assert_eq!(large.code, "import_conflict");
+        assert!(large.message.ends_with("（配置文件超过 1 MiB 上限）"));
         let original = Some(b"model='old'\n".to_vec());
         std::fs::write(&path, original.as_ref().unwrap()).unwrap();
         std::fs::write(&path, b"model='external-new'\n").unwrap();
-        assert_eq!(
-            install(&path, b"model='ours'\n", &original)
-                .err()
-                .unwrap()
-                .code,
-            "import_conflict"
-        );
+        let changed = install(&path, b"model='ours'\n", &original).unwrap_err();
+        assert_eq!(changed.code, "import_conflict");
+        assert!(changed.message.ends_with("（读取期间配置发生变化）"));
         assert_eq!(std::fs::read(&path).unwrap(), b"model='external-new'\n");
         let held = lock(&f.home).unwrap();
-        assert!(lock(&f.home).is_err());
+        let busy = lock(&f.home).unwrap_err();
+        assert_eq!(busy.code, "import_conflict");
+        assert!(busy
+            .message
+            .ends_with("（配置目录导入锁被占用或权限不符合要求）"));
         drop(held);
         assert!(lock(&f.home).is_ok());
     }

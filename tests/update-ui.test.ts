@@ -1,4 +1,7 @@
 import {describe,expect,it} from "vitest";
+import {createElement} from "react";
+import {renderToStaticMarkup} from "react-dom/server";
+import {RemoteChangelog} from "../src/components/AboutChangelog";
 import {UPDATE_BUTTONS,updateProgressPresentation} from "../src/lib/update-ui";
 import type {UpdateProgress} from "../src/types";
 
@@ -7,6 +10,16 @@ const progress=(value:Partial<UpdateProgress>):UpdateProgress=>({
 });
 
 describe("update UI presentation",()=>{
+  it("renders remote notes as escaped text and handles a missing body",()=>{
+    const render=(releaseNotes:string|null)=>renderToStaticMarkup(createElement(RemoteChangelog,{remoteVersion:"0.6.0",releaseNotes}));
+    const html=render("## 修复\n- **备份**\n- <script>alert(1)</script>\n- [下载](https://example.org)");
+    expect(html).toContain("发现新版本 v0.6.0 · 更新日志");
+    expect(html).toContain("<strong>备份</strong>");
+    expect(html).toContain("&lt;script&gt;");
+    expect(html).not.toMatch(/<script|<a\b/);
+    expect(render(null)).toContain("该版本暂未提供更新说明。");
+  });
+
   it("disables the button only while checking and exposes the latest state",()=>{
     expect(UPDATE_BUTTONS.checking).toEqual({text:"正在检查…",disabled:true});
     expect(UPDATE_BUTTONS.latest.text).toBe("已是最新版本");

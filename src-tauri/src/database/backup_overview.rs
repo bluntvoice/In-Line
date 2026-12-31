@@ -65,10 +65,7 @@ impl Database {
                     scan.incomplete = true;
                     continue;
                 }
-                if !path
-                    .extension()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("db"))
-                {
+                if !is_backup_file_name(&path) {
                     scan.other_bytes += meta.len();
                     scan.other_files += 1;
                     continue;
@@ -95,7 +92,7 @@ impl Database {
     }
 }
 
-// Only the desktop writes this hint after VACUUM INTO succeeds. Never use it for
+// Only the desktop writes this hint after publishing the backup. Never use it for
 // recovery, pruning, or a path outside the ordinary backup directory.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Receipt {
@@ -121,10 +118,9 @@ impl Receipt {
     }
 
     fn ordinary_name(&self) -> bool {
-        let Some(stem) = self
-            .name
-            .strip_prefix("InLine-backup-")
-            .and_then(|x| x.strip_suffix(".db"))
+        let Some(stem) = backup_stem(Path::new(&self.name))
+            .filter(|_| Path::new(&self.name).file_name() == Some(self.name.as_ref()))
+            .and_then(|x| x.strip_prefix("InLine-backup-"))
         else {
             return false;
         };
@@ -247,7 +243,7 @@ mod tests {
         for (choices, expected) in [([true, true], 3), ([false, true], 2), ([false, false], 1)] {
             let db = Database::open_root(root()).unwrap();
             let auto = db.backup_overview().latest.unwrap();
-            assert!(auto.name.ends_with("-auto.db"));
+            assert!(auto.name.ends_with("-auto.db.gz"));
             let initial = fs::read(&auto.path).unwrap();
             let mut prompts = 0;
             let mut bytes = auto.size;
@@ -320,8 +316,8 @@ mod tests {
         let initial = first
             .backup_dir
             .join("InLine-backup-20261218-100000-manual.db");
-        let a = first.available_backup_path(initial.clone());
-        let stale = second.available_backup_path(initial.clone());
+        let a = Database::available_backup_path(initial.clone());
+        let stale = Database::available_backup_path(initial.clone());
         assert_eq!(a, stale);
         first.with_conn(|c| Database::vacuum_into(c, &a)).unwrap();
         first.note_backup(&backup_info(&a).unwrap());
@@ -330,7 +326,7 @@ mod tests {
             .with_conn(|c| Database::vacuum_into(c, &stale))
             .is_err());
         assert!(second.manual_backup(|_| false).unwrap().is_none());
-        let b = second.available_backup_path(initial);
+        let b = Database::available_backup_path(initial);
         assert!(b.ends_with("InLine-backup-20261218-100000-manual-2.db"));
         second.with_conn(|c| Database::vacuum_into(c, &b)).unwrap();
         second.note_backup(&backup_info(&b).unwrap());

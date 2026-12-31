@@ -567,8 +567,7 @@ fn timeline_v14_migration_backs_up_and_keeps_a_failed_ddl_atomic() {
         })
         .unwrap()
         .path();
-    let backup_reader =
-        Connection::open_with_flags(&backup, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let backup_reader = read_snapshot(backup.to_str().unwrap());
     Database::check_integrity(&backup_reader).unwrap();
     assert_eq!(Database::schema_version(&backup_reader).unwrap(), 14);
     assert_eq!(snapshot(&backup_reader), before);

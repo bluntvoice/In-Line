@@ -178,10 +178,9 @@ fn f4_v15_initial_learning_preserves_business_data_and_creates_usable_paired_bac
         .list_backups()
         .unwrap()
         .into_iter()
-        .find(|backup| backup.name.ends_with("before-migration.db"))
+        .find(|backup| backup.name.ends_with("before-migration.db.gz"))
         .unwrap();
-    let paired =
-        Connection::open_with_flags(&backup.path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let paired = read_snapshot(&backup.path);
     assert_eq!(Database::schema_version(&paired).unwrap(), 15);
     assert_eq!(
         paired
@@ -487,8 +486,7 @@ fn f4_application_auto_backup_and_mcp_artifact_have_distinct_private_state() {
     let manual = db.create_backup("manual").unwrap();
     let automatic = db.create_backup("auto").unwrap();
     for backup in [manual, automatic] {
-        let saved =
-            Connection::open_with_flags(backup.path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let saved = read_snapshot(&backup.path);
         assert!(!enabled_on(&saved).unwrap());
         assert!(pause_token(&saved, PERSON, SEA).unwrap().is_some());
         assert_eq!(

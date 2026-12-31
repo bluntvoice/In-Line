@@ -24,6 +24,7 @@ pub struct UpdateCheckResponse {
     pub status: String,
     pub local_version: String,
     pub remote_version: Option<String>,
+    pub release_notes: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -31,6 +32,7 @@ pub struct UpdateCheckResponse {
 pub struct UpdateProgress {
     pub phase: String,
     pub version: Option<String>,
+    pub release_notes: Option<String>,
     pub downloaded_bytes: u64,
     pub total_bytes: Option<u64>,
     pub percent: Option<u8>,
@@ -42,6 +44,7 @@ impl Default for UpdateProgress {
         Self {
             phase: "idle".into(),
             version: None,
+            release_notes: None,
             downloaded_bytes: 0,
             total_bytes: None,
             percent: None,
@@ -51,6 +54,14 @@ impl Default for UpdateProgress {
 }
 
 impl UpdateProgress {
+    fn failed(self, message: String) -> Self {
+        Self {
+            phase: "failed".into(),
+            message: Some(message),
+            ..self
+        }
+    }
+
     fn active(&self) -> bool {
         matches!(
             self.phase.as_str(),
@@ -85,9 +96,18 @@ struct GitHubRelease {
     url: String,
     html_url: String,
     tag_name: String,
+    body: Option<String>,
     draft: bool,
     prerelease: bool,
     assets: Vec<GitHubAsset>,
+}
+
+impl GitHubRelease {
+    fn release_notes(&self) -> Option<String> {
+        let mut notes = self.body.as_deref()?.trim().replace("\r\n", "\n");
+        notes.truncate(notes.floor_char_boundary(32 * 1024));
+        (!notes.is_empty()).then_some(notes)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -340,6 +360,7 @@ async fn download_and_install(
     app: AppHandle,
     client: Client,
     plan: DownloadPlan,
+    initial: UpdateProgress,
 ) -> Result<(), String> {
     let (partial_path, final_path) = prepare_download_target(&updates_root(), &plan)?;
     let response = client
@@ -372,12 +393,10 @@ async fn download_and_install(
             set_progress(
                 &app,
                 UpdateProgress {
-                    phase: "downloading".into(),
-                    version: Some(plan.version.clone()),
                     downloaded_bytes: downloaded,
                     total_bytes: total,
                     percent: progress_percent(downloaded, total),
-                    message: None,
+                    ..initial.clone()
                 },
             );
             last_emit = Instant::now();
@@ -390,11 +409,10 @@ async fn download_and_install(
         &app,
         UpdateProgress {
             phase: "verifying".into(),
-            version: Some(plan.version.clone()),
             downloaded_bytes: downloaded,
             total_bytes: total,
             percent: progress_percent(downloaded, total),
-            message: None,
+            ..initial.clone()
         },
     );
     let actual_digest = sha256_file(&partial_path)?;
@@ -407,11 +425,10 @@ async fn download_and_install(
         &app,
         UpdateProgress {
             phase: "launching".into(),
-            version: Some(plan.version),
             downloaded_bytes: downloaded,
             total_bytes: total,
             percent: Some(100),
-            message: None,
+            ..initial
         },
     );
     let mut child = Command::new(&final_path)
@@ -436,6 +453,7 @@ pub async fn check_for_update(app: AppHandle) -> Result<UpdateCheckResponse, Str
             status: "downloading".into(),
             local_version: env!("CARGO_PKG_VERSION").into(),
             remote_version: current.version,
+            release_notes: current.release_notes,
         });
     }
     set_progress(
@@ -476,50 +494,43 @@ pub async fn check_for_update(app: AppHandle) -> Result<UpdateCheckResponse, Str
         }
     };
     if remote <= local {
-        app.state::<UpdateManager>().set(UpdateProgress::default());
+        set_progress(&app, UpdateProgress::default());
         return Ok(UpdateCheckResponse {
             status: "up_to_date".into(),
             local_version: local.to_string(),
             remote_version: Some(remote.to_string()),
+            release_notes: None,
         });
     }
+    let release_notes = release.release_notes();
+    let initial = UpdateProgress {
+        phase: "downloading".into(),
+        version: Some(remote.to_string()),
+        release_notes: release_notes.clone(),
+        ..UpdateProgress::default()
+    };
     let plan = match select_windows_asset(&release, &remote) {
         Ok(value) => value,
         Err(error) => {
-            app.state::<UpdateManager>().set(UpdateProgress::default());
+            set_progress(&app, initial.failed(error.clone()));
             return Err(error);
         }
     };
-    set_progress(
-        &app,
-        UpdateProgress {
-            phase: "downloading".into(),
-            version: Some(plan.version.clone()),
-            ..UpdateProgress::default()
-        },
-    );
+    set_progress(&app, initial.clone());
     if let Err(error) = show_update_window(&app) {
-        app.state::<UpdateManager>().set(UpdateProgress::default());
+        set_progress(&app, initial.failed(error.clone()));
         return Err(error);
     }
     let background_app = app.clone();
     tauri::async_runtime::spawn(async move {
-        if let Err(error) = download_and_install(background_app.clone(), client, plan).await {
+        if let Err(error) =
+            download_and_install(background_app.clone(), client, plan, initial).await
+        {
             let progress = background_app.state::<UpdateManager>().get();
             if let Some(path) = progress.version.as_deref() {
                 let _ = fs::remove_dir_all(updates_root().join(format!("v{path}")));
             }
-            set_progress(
-                &background_app,
-                UpdateProgress {
-                    phase: "failed".into(),
-                    version: progress.version,
-                    downloaded_bytes: progress.downloaded_bytes,
-                    total_bytes: progress.total_bytes,
-                    percent: progress.percent,
-                    message: Some(error),
-                },
-            );
+            set_progress(&background_app, progress.failed(error));
             let _ = show_update_window(&background_app);
         } else {
             drop(operation);
@@ -530,6 +541,7 @@ pub async fn check_for_update(app: AppHandle) -> Result<UpdateCheckResponse, Str
         status: "downloading".into(),
         local_version: local.to_string(),
         remote_version: Some(remote.to_string()),
+        release_notes,
     })
 }
 
@@ -560,6 +572,7 @@ mod tests {
             url: "https://api.github.com/repos/bluntvoice/In-Line/releases/123".into(),
             html_url: format!("https://github.com/bluntvoice/In-Line/releases/tag/{tag}"),
             tag_name: tag.into(),
+            body: None,
             draft: false,
             prerelease: false,
             assets,
@@ -574,6 +587,41 @@ mod tests {
             ),
             digest: digest.map(str::to_string),
         }
+    }
+
+    #[test]
+    fn release_notes_survive_download_failure_and_serialize_as_text() {
+        let release: GitHubRelease = serde_json::from_value(serde_json::json!({
+            "url":"", "html_url":"", "tag_name":"v0.6.0", "draft":false,
+            "prerelease":false, "assets":[], "body":"  ## 新增\r\n- 项目\r\n "
+        }))
+        .unwrap();
+        let manager = UpdateManager::default();
+        manager.set(UpdateProgress {
+            version: Some("0.6.0".into()),
+            phase: "downloading".into(),
+            release_notes: release.release_notes(),
+            ..UpdateProgress::default()
+        });
+        manager.set(manager.get().failed("中断".into()));
+        let state = serde_json::to_value(manager.get()).unwrap();
+        assert_eq!(state["releaseNotes"], "## 新增\n- 项目");
+        assert_eq!(state["version"], "0.6.0");
+    }
+
+    #[test]
+    fn missing_and_blank_notes_are_absent() {
+        let mut r = release("v0.6.0", vec![]);
+        assert_eq!(r.release_notes(), None);
+        r.body = Some(" \t\r\n ".into());
+        assert_eq!(r.release_notes(), None);
+    }
+
+    #[test]
+    fn oversized_notes_end_on_a_utf8_boundary() {
+        let mut r = release("v0.6.0", vec![]);
+        r.body = Some("新".repeat(12_000));
+        assert_eq!(r.release_notes().unwrap(), "新".repeat(32 * 1024 / 3));
     }
 
     #[test]

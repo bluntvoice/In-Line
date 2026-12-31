@@ -46,7 +46,9 @@ fn current_open_paths_reject_future_schema_without_changing_the_file() {
     let future_root = f.root.join("future");
     fs::create_dir(&future_root).unwrap();
     let future = future_root.join("inline.db");
-    fs::copy(f.source.create_backup("manual").unwrap().path, &future).unwrap();
+    f.source
+        .with_conn(|c| Database::vacuum_into(c, &future))
+        .unwrap();
     let connection = Connection::open(&future).unwrap();
     connection
         .execute_batch("PRAGMA journal_mode=DELETE;")
@@ -152,6 +154,185 @@ fn staged_files_cleared(db: &Database) {
 }
 
 #[test]
+fn compact_backup_round_trip_535_tasks() {
+    let f = Fixture::new();
+    for n in 1..=535 {
+        let task = f
+            .source
+            .save_task(sample(&format!("复核运输协议第{n}份")))
+            .unwrap();
+        if n % 10 == 0 {
+            f.source
+                .add_log(task.id, format!("第{n}份附件已核对"))
+                .unwrap();
+        }
+    }
+    f.source
+        .set_setting("ui_scale".into(), "130".into())
+        .unwrap();
+    let legacy = f.root.join("原始快照.db");
+    f.source
+        .with_conn(|c| Database::vacuum_into(c, &legacy))
+        .unwrap();
+    let bytes = legacy.metadata().unwrap().len();
+    let backup = f.source.create_backup("manual").unwrap();
+    println!("535 tasks: .db={bytes} bytes, .db.gz={} bytes", backup.size);
+    assert!(backup.name.ends_with("-manual.db.gz"));
+    assert!(backup.size < 1_000_000 && backup.size * 2 < bytes);
+    Database::validate_backup_file(Path::new(&backup.path)).unwrap();
+    let saved = read_snapshot(&backup.path);
+    integrity(&saved, 16);
+    let before = current_business(&f.source);
+    assert_eq!(business(&saved), before);
+    for table in [
+        "mcp_change_events",
+        "mcp_field_versions",
+        "mcp_task_versions",
+        "f4_task_samples",
+    ] {
+        let sql = format!("SELECT COUNT(*) FROM {table}");
+        let count = |c: &Connection| {
+            c.query_row(&sql, [], |r| r.get::<_, i64>(0))
+                .map_err(display_error)
+        };
+        assert!(f.source.with_conn(count).unwrap() > 0, "{table}");
+        assert_eq!(count(&saved).unwrap(), 0);
+    }
+    assert_eq!(
+        saved
+            .query_row("SELECT total_events FROM mcp_change_index", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    let imported = f.target.import_backup(backup.path).unwrap();
+    assert!(imported.name.ends_with("-import.db.gz"));
+    // Merge assigns a fresh allocated_at to current numbers. Compare both formats
+    // at the same restore time, in addition to the exact source/snapshot check.
+    let _clock = TestClock::at(&Utc::now().to_rfc3339());
+    let control = Database::open_at(f.root.join("control/inline.db")).unwrap();
+    let old = control
+        .import_backup(legacy.to_string_lossy().into())
+        .unwrap();
+    assert_eq!(
+        counts(control.restore_backup(old.path).unwrap()),
+        (535, 0, 0)
+    );
+    assert_eq!(
+        counts(f.target.restore_backup(imported.path).unwrap()),
+        (535, 0, 0)
+    );
+    let after = current_business(&f.target);
+    let reference = current_business(&control);
+    drop(control);
+    for (table, (expected, actual)) in reference.iter().zip(&after).enumerate() {
+        assert_eq!(actual.len(), before[table].len());
+        assert_eq!(actual.len(), expected.len(), "business table {table}");
+        for (a, b) in actual.iter().zip(expected) {
+            assert_eq!(a, b, "business table {table}");
+        }
+    }
+    assert_eq!(f.target.settings().unwrap()["ui_scale"], "130");
+    f.finish();
+}
+
+#[test]
+fn legacy_import_restore_and_mixed_retention() {
+    let f = Fixture::new();
+    f.source.save_task(sample("旧版备份核对")).unwrap();
+    let legacy = f.root.join("历史.DB");
+    f.source
+        .with_conn(|c| Database::vacuum_into(c, &legacy))
+        .unwrap();
+    Database::validate_backup_file(&legacy).unwrap();
+    let imported = f
+        .target
+        .import_backup(legacy.to_string_lossy().into_owned())
+        .unwrap();
+    assert!(imported.name.ends_with("-import.db"));
+    assert_eq!(
+        counts(f.target.restore_backup(imported.path).unwrap()),
+        (1, 0, 0)
+    );
+    let compressed = f.target.create_backup("manual").unwrap();
+    let next = Database::available_backup_path(PathBuf::from(&compressed.path));
+    assert!(next.to_string_lossy().ends_with("-manual-2.db.gz"));
+    for n in 0..4 {
+        fs::copy(&legacy, f.target.backup_dir.join(format!("manual-{n}.DB"))).unwrap();
+    }
+    Database::normalize_backup_names(&f.target.backup_dir).unwrap();
+    let all = f.target.list_backups().unwrap();
+    assert_eq!(all.len(), 7);
+    assert_eq!(f.target.backup_overview().backups, all);
+    let cleanup = f.target.cleanup_backups().unwrap();
+    assert_eq!(cleanup.backups, all[..5]);
+    assert_eq!(cleanup.deleted_count, 2);
+    f.finish();
+}
+
+#[test]
+fn publishing_a_compressed_snapshot_never_replaces_another_writer() {
+    let f = Fixture::new();
+    let path = f.source.backup_dir.join("manual-old.DB.GZ");
+    fs::write(&path, b"existing").unwrap();
+    assert!(f
+        .source
+        .with_conn(|c| Database::backup_connection(c, &path))
+        .is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"existing");
+    assert_eq!(fs::read_dir(&f.source.backup_dir).unwrap().count(), 1);
+    Database::normalize_backup_names(&f.source.backup_dir).unwrap();
+    let backups = f.source.list_backups().unwrap();
+    assert_eq!(backups.len(), 1);
+    assert!(backups[0].name.ends_with("-manual.db.gz"));
+    f.finish();
+}
+
+#[test]
+fn oversized_gzip_is_rejected_before_merge() {
+    use std::io::Read;
+    let f = Fixture::new();
+    let path = f.target.backup_dir.join("超限.db.gz");
+    let mut encoder = flate2::write::GzEncoder::new(
+        fs::File::create(&path).unwrap(),
+        flate2::Compression::fast(),
+    );
+    io::copy(&mut io::repeat(0).take(256 * 1024 * 1024 + 1), &mut encoder).unwrap();
+    encoder.finish().unwrap();
+    assert!(Database::validate_backup_file(&path)
+        .unwrap_err()
+        .contains("256 MiB"));
+    assert!(f
+        .target
+        .restore_backup(path.to_string_lossy().into())
+        .unwrap_err()
+        .contains("256 MiB"));
+    staged_files_cleared(&f.target);
+    assert_eq!(fs::read_dir(&f.target.backup_dir).unwrap().count(), 1);
+    f.finish();
+}
+
+#[test]
+fn corrupt_gzip_never_leaves_staging_files() {
+    let f = Fixture::new();
+    let backup = f.source.create_backup("manual").unwrap();
+    let mut bytes = fs::read(backup.path).unwrap();
+    let path = f.target.backup_dir.join("损坏.DB.GZ");
+    let len = bytes.len();
+    bytes.push(0);
+    for length in [4, len - 1, len + 1] {
+        fs::write(&path, &bytes[..length]).unwrap();
+        assert!(Database::validate_backup_file(&path).is_err());
+        assert!(f
+            .target
+            .restore_backup(path.to_string_lossy().into())
+            .is_err());
+        staged_files_cleared(&f.target);
+    }
+    f.finish();
+}
+
+#[test]
 fn restoring_the_same_conflict_does_not_expand_the_next_backup() {
     let _clock = TestClock::at("2026-10-02T10:00:00+08:00");
     let fixture = Fixture::new();
@@ -193,8 +374,7 @@ fn restoring_the_same_conflict_does_not_expand_the_next_backup() {
         }
         let result = counts(result);
         let snap = target.create_backup("manual").unwrap();
-        let saved =
-            Connection::open_with_flags(&snap.path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let saved = read_snapshot(&snap.path);
         integrity(&saved, DATABASE_SCHEMA_VERSION);
         let rows = business(&saved);
         let pages = ["page_count", "page_size", "freelist_count"].map(|field| {
@@ -209,8 +389,7 @@ fn restoring_the_same_conflict_does_not_expand_the_next_backup() {
                 item.name.contains("before-restore") && !previous_backups.contains(&item.path)
             })
             .unwrap();
-        let emergency_db =
-            Connection::open_with_flags(&emergency.path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let emergency_db = read_snapshot(&emergency.path);
         integrity(&emergency_db, DATABASE_SCHEMA_VERSION);
         assert_eq!(business(&emergency_db), before);
         assert_eq!(generation(&emergency_db), initial_generation + round - 1);
@@ -238,7 +417,11 @@ fn restoring_the_same_conflict_does_not_expand_the_next_backup() {
         assert_eq!(digest(&backup.path), source_hash);
         assert_eq!(digest(&imported.path), source_hash);
         staged_files_cleared(target);
-        let observed = (rows, snap.size, pages, statistics);
+        // Generation changes can alter gzip coding even with identical SQLite page counts.
+        let unpacked = Staged::unpack(Path::new(&snap.path), &target.backup_dir).unwrap();
+        let size = unpacked.0.metadata().unwrap().len();
+        assert_eq!(size, pages[0] * pages[1]);
+        let observed = (rows, size, pages, statistics);
         if let Some(baseline) = &baseline {
             assert_eq!(baseline, &observed);
         } else {
@@ -787,7 +970,7 @@ fn legacy_restore_migrates_only_the_stage_and_rejects_unsafe_backups() {
         }).unwrap();
         let b = f.source.create_backup("manual").unwrap();
         let hash = digest(&b.path);
-        let saved = Connection::open_with_flags(&b.path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let saved = read_snapshot(&b.path);
         integrity(&saved, version);
         drop(saved);
         f.target.save_task(sample("兼容备份")).unwrap();
@@ -832,7 +1015,9 @@ fn legacy_restore_migrates_only_the_stage_and_rejects_unsafe_backups() {
     let corrupt = f.target.backup_dir.join("synthetic-corrupt.db");
     fs::write(&corrupt, b"invalid SQLite file").unwrap();
     let future = f.target.backup_dir.join("synthetic-v16.db");
-    fs::copy(f.source.create_backup("manual").unwrap().path, &future).unwrap();
+    f.source
+        .with_conn(|c| Database::vacuum_into(c, &future))
+        .unwrap();
     Connection::open(&future)
         .unwrap()
         .execute(
@@ -907,8 +1092,7 @@ fn failed_restore_rolls_back_owner_history_and_generation_and_preserves_emergenc
         .into_iter()
         .find(|b| b.name.contains("before-restore"))
         .unwrap();
-    let saved =
-        Connection::open_with_flags(&backup.path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let saved = read_snapshot(&backup.path);
     integrity(&saved, DATABASE_SCHEMA_VERSION);
     assert_eq!(business(&saved), before);
     assert_eq!(generation(&saved), generation_before);
@@ -1042,8 +1226,7 @@ fn ro4_unwritable_receipt_keeps_valid_backup_and_stale_preview_aborts() {
         .file_name()
         .to_string_lossy()
         .ends_with(".tmp")));
-    let checked =
-        Connection::open_with_flags(&saved.path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let checked = read_snapshot(&saved.path);
     integrity(&checked, 16);
     assert_eq!(business(&checked), before);
     drop(checked);
@@ -1132,8 +1315,7 @@ fn ro4_v16_desktop_and_redacted_replay_preserve_recovery_points() {
         };
         let create_ms = started.elapsed().as_millis();
         let hash = digest(&file.path);
-        let source =
-            Connection::open_with_flags(&file.path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let source = read_snapshot(&file.path);
         integrity(&source, 16);
         assert_eq!(business(&source), source_rows);
         let marker: i64 = source
@@ -1179,9 +1361,7 @@ fn ro4_v16_desktop_and_redacted_replay_preserve_recovery_points() {
             let snapshot = snapshots.next().unwrap();
             assert!(snapshots.next().is_none());
             drop(snapshots);
-            let saved =
-                Connection::open_with_flags(&snapshot.path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-                    .unwrap();
+            let saved = read_snapshot(&snapshot.path);
             integrity(&saved, 16);
             assert_eq!(business(&saved), before);
             assert_eq!(generation(&saved), old_generation);
@@ -1230,7 +1410,7 @@ fn ro4_mixed_retention_reports_candidates_without_cleanup() {
                 (
                     Path::new(&regular.path),
                     db.backup_dir
-                        .join(format!("InLine-backup-20261001-10000{i}-manual.db")),
+                        .join(format!("InLine-backup-20261001-10000{i}-manual.db.gz")),
                 )
             } else {
                 (
@@ -1304,7 +1484,7 @@ fn ro4_prior_day_and_recent_manual_do_not_suppress_protection() {
         .backup_dir
         .join("InLine-backup-20251001-120000-auto.db");
     f.source
-        .with_conn(|c| Database::backup_connection(c, &older))
+        .with_conn(|c| Database::vacuum_into(c, &older))
         .unwrap();
     let old_hash = digest(&older);
     let manual = f.source.create_backup("manual").unwrap();
@@ -1314,16 +1494,14 @@ fn ro4_prior_day_and_recent_manual_do_not_suppress_protection() {
     let upgraded = Database::open_root(dir.clone()).unwrap();
     let backups = upgraded.list_backups().unwrap();
     assert_eq!(backups.len(), 4);
-    for name in ["-before-migration.db", "-auto.db"] {
+    for name in ["-before-migration.db.gz", "-auto.db.gz"] {
         let matching: Vec<_> = backups
             .iter()
             .filter(|b| b.name.ends_with(name) && Path::new(&b.path) != older.as_path())
             .collect();
         assert_eq!(matching.len(), 1);
-        let saved =
-            Connection::open_with_flags(&matching[0].path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .unwrap();
-        let version = if name == "-auto.db" { 16 } else { 15 };
+        let saved = read_snapshot(&matching[0].path);
+        let version = if name == "-auto.db.gz" { 16 } else { 15 };
         integrity(&saved, version);
         assert_eq!(business(&saved), rows);
         ro4_evidence(

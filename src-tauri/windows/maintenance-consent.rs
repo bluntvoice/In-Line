@@ -1,13 +1,10 @@
 #![windows_subsystem = "windows"]
 
 use std::{
-    ffi::{c_void, OsStr, OsString},
+    ffi::{c_void, OsString},
     fs::OpenOptions,
     io::{self, Read, Write},
-    os::windows::{
-        ffi::{OsStrExt, OsStringExt},
-        io::AsRawHandle,
-    },
+    os::windows::{ffi::OsStringExt, io::AsRawHandle},
     path::{Path, PathBuf},
     ptr::null_mut,
     time::{Duration, Instant},
@@ -49,6 +46,61 @@ extern "system" {
 #[link(name = "user32")]
 extern "system" {
     fn MessageBoxW(owner: Handle, message: *const u16, title: *const u16, flags: u32) -> i32;
+    fn SetForegroundWindow(hwnd: Handle) -> i32;
+}
+
+// CommCtrl.h declares TASKDIALOGCONFIG under #pragma pack(1), including on x64.
+#[repr(C, packed)]
+#[derive(Default)]
+struct TaskDialogConfig {
+    size: u32,
+    parent: Handle,
+    instance: Handle,
+    flags: u32,
+    common_buttons: u32,
+    window_title: *const u16,
+    main_icon: *const u16,
+    main_instruction: *const u16,
+    content: *const u16,
+    button_count: u32,
+    buttons: *const c_void,
+    default_button: i32,
+    radio_count: u32,
+    radio_buttons: *const c_void,
+    default_radio: i32,
+    verification_text: *const u16,
+    expanded_information: *const u16,
+    expanded_control_text: *const u16,
+    collapsed_control_text: *const u16,
+    footer_icon: *const u16,
+    footer: *const u16,
+    callback: Option<extern "system" fn(Handle, u32, usize, isize, isize) -> i32>,
+    callback_data: isize,
+    width: u32,
+}
+
+#[link(name = "comctl32")]
+extern "system" {
+    fn TaskDialogIndirect(
+        config: *const TaskDialogConfig,
+        button: *mut i32,
+        radio: *mut i32,
+        checked: *mut i32,
+    ) -> i32;
+}
+
+extern "system" fn dialog_callback(
+    hwnd: Handle,
+    notification: u32,
+    _: usize,
+    _: isize,
+    _: isize,
+) -> i32 {
+    const TDN_CREATED: u32 = 0;
+    if notification == TDN_CREATED {
+        unsafe { SetForegroundWindow(hwnd) };
+    }
+    0
 }
 
 struct Process(Handle);
@@ -58,18 +110,67 @@ impl Drop for Process {
     }
 }
 
+fn display_root(root: &Path) -> String {
+    let path = root.to_string_lossy();
+    if let Some(share) = path.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{share}");
+    }
+    path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned()
+}
+
+#[test]
+fn display_root_formats_drive_and_unc_paths() {
+    for (root, expected) in [
+        (r"\\?\D:\Application\In Line", r"D:\Application\In Line"),
+        (r"\\?\UNC\server\share\应用", r"\\server\share\应用"),
+        (r"\\server\share", r"\\server\share"),
+        (r"D:\应用", r"D:\应用"),
+    ] {
+        assert_eq!(display_root(Path::new(root)), expected);
+    }
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(Some(0)).collect()
+}
+
 fn confirm(root: &Path, operation: &str) -> bool {
+    const IDYES: i32 = 6;
+    const IDNO: i32 = 7;
+    const TDF_ALLOW_DIALOG_CANCELLATION: u32 = 0x0008;
+    const TDCBF_YES_BUTTON: u32 = 0x0002;
+    const TDCBF_NO_BUTTON: u32 = 0x0004;
+    const TD_INFORMATION_ICON: *const u16 = (-3i16 as u16) as usize as *const u16;
+
+    let title = wide("In Line 安装维护");
+    let heading = format!("正在{operation} In Line，请确认安全退出");
     let message = format!(
-        "正在{} In Line。请确认安全结束此安装目录中正在运行的程序和连接。\n\n{}\n\n正在处理的任务会先完成。若无法安全退出，本次{}将停止。",
-        operation, root.display(), operation
+        "请确认安全结束此安装目录中正在运行的程序和连接：\n\n{}\n\n正在处理的任务会先完成。若无法安全退出，本次{operation}将停止。",
+        display_root(root)
     );
-    let title: Vec<_> = OsStr::new("In Line 安装维护")
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-    let message: Vec<_> = OsStr::new(&message).encode_wide().chain(Some(0)).collect();
-    // Yes/No, confirmation icon, default No, foreground.
-    unsafe { MessageBoxW(null_mut(), message.as_ptr(), title.as_ptr(), 0x0001_0124) == 6 }
+    let instruction = wide(&heading);
+    let content = wide(&message);
+    let config = TaskDialogConfig {
+        size: std::mem::size_of::<TaskDialogConfig>() as u32,
+        flags: TDF_ALLOW_DIALOG_CANCELLATION,
+        common_buttons: TDCBF_YES_BUTTON | TDCBF_NO_BUTTON,
+        window_title: title.as_ptr(),
+        main_icon: TD_INFORMATION_ICON,
+        main_instruction: instruction.as_ptr(),
+        content: content.as_ptr(),
+        default_button: IDNO,
+        callback: Some(dialog_callback),
+        ..Default::default()
+    };
+    let mut button = 0;
+    let hr = unsafe { TaskDialogIndirect(&config, &mut button, null_mut(), null_mut()) };
+    if hr == 0 {
+        return button == IDYES;
+    }
+
+    // Yes/No, information icon, default No, foreground.
+    let fallback = wide(&format!("{heading}\n\n{message}"));
+    unsafe { MessageBoxW(null_mut(), fallback.as_ptr(), title.as_ptr(), 0x0001_0144) == IDYES }
 }
 
 fn matches_target(pid: u32, created: u64, root: &Path) -> Option<Process> {

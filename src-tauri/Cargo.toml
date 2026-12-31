@@ -17,6 +17,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 chrono = { version = "0.4", features = ["clock", "serde"] }
 dirs = "6"
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["gzip", "json", "rustls-tls", "stream"] }
 rmcp = { version = "3.1.2", features = ["transport-io", "client", "transport-child-process"] }
