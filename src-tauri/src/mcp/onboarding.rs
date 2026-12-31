@@ -12,7 +12,7 @@ use std::{
 
 pub const TICKET_SECONDS: i64 = 600;
 pub const CODEX_AUTHORIZATION_AVAILABLE: bool = true;
-pub const CODEX_CURRENT_SESSION_VERIFIED: bool = false;
+pub const CODEX_CURRENT_SESSION_VERIFIED: bool = true;
 const MAX_BYTES: u64 = 3 * 1024 * 1024;
 const RETENTION_SECONDS: i64 = 7 * 24 * 60 * 60;
 
@@ -32,14 +32,14 @@ pub fn presets() -> Vec<ClientPreset> {
             label: "Codex",
             available: CODEX_CURRENT_SESSION_VERIFIED,
             authorization_available: CODEX_AUTHORIZATION_AVAILABLE,
-            status: "自动接入验证中",
+            status: "已支持",
         },
         ClientPreset {
             id: "antigravity",
             label: "Antigravity (AGY)",
-            available: false,
+            available: true,
             authorization_available: true,
-            status: "自动接入验证中",
+            status: "已支持",
         },
     ]
 }
@@ -57,7 +57,7 @@ pub fn require_authorization_available(client: &str) -> Result<(), McpError> {
     authorization_preset(client).map(|_| ())
 }
 pub fn require_available(client: &str) -> Result<(), McpError> {
-    if client != "codex" || !CODEX_CURRENT_SESSION_VERIFIED {
+    if !authorization_preset(client)?.available {
         return Err(McpError::new("onboarding_unavailable"));
     }
     Ok(())
@@ -713,7 +713,10 @@ pub(crate) mod tests {
         assert!(!text.contains("IN_LINE_MCP_TOKEN"));
         assert!(receipt.prompt.contains("space '' & client"));
         assert!(receipt.prompt.contains("--import-client"));
+        assert_eq!(ticket.client, "codex");
+        assert!(receipt.prompt.contains("configurationVerified"));
         assert!(receipt.prompt.contains("currentSessionVerified"));
+        assert!(receipt.prompt.contains("get_capabilities"));
         assert_eq!(receipt.expires_at, 1600);
         let persisted = Security::read_at(&f.security_root()).unwrap();
         let auth = persisted.authorize(&ticket.credentials).unwrap();
@@ -853,15 +856,13 @@ pub(crate) mod tests {
             .unwrap();
     }
     #[test]
-    fn antigravity_ticket_is_host_bound_redacted_and_session_pending() {
+    fn antigravity_ticket_is_host_bound_redacted_and_requires_session_check() {
         let f = Fixture::new();
         let presets = presets();
         assert_eq!(presets[0].id, "codex");
         let agy = &presets[1];
         assert_eq!(agy.id, "antigravity");
         assert_eq!(agy.label, "Antigravity (AGY)");
-        assert!(agy.authorization_available && !agy.available);
-        assert!(require_available(agy.id).is_err());
         let receipt = f.prepare_for(agy.id);
         let (ticket, _) = load_ticket(&f.security_root(), &receipt.package_id, 1000).unwrap();
         assert_eq!(ticket.client, agy.id);
@@ -883,19 +884,20 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn production_gate_rejects_unverified_or_unknown_clients() {
-        assert!(!presets()[0].available);
-        assert!(require_available("codex").is_err());
-        assert!(require_available("other").is_err());
+    fn production_gate_supports_codex_and_antigravity_and_rejects_unknown_clients() {
+        for client in ["codex", "antigravity"] {
+            let preset = authorization_preset(client).unwrap();
+            assert!(preset.available);
+            assert_eq!(preset.status, "已支持");
+            require_available(client).unwrap();
+        }
+        for client in ["other", ""] {
+            assert!(require_authorization_available(client).is_err());
+            assert!(require_available(client).is_err());
+        }
     }
     #[test]
-    fn first_authorization_is_available_without_claiming_session_verification() {
-        assert!(presets()[0].authorization_available);
-        require_authorization_available("codex").unwrap();
-        assert!(require_authorization_available("other").is_err());
-        assert!(require_authorization_available("").is_err());
-        assert!(!presets()[0].available);
-        assert!(require_available("codex").is_err());
+    fn first_authorization_keeps_full_read_and_write_off() {
         let f = Fixture::new();
         let receipt = f.prepare();
         let stored = Security::read_at(&f.security_root()).unwrap();

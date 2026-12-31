@@ -65,7 +65,7 @@ pub(crate) fn presets() -> Vec<onboarding::ClientPreset> {
         available: false,
         authorization_available: available,
         status: if available {
-            "独立授权，导入后单独验证"
+            "独立授权"
         } else {
             "未安装 CLI 程序"
         },

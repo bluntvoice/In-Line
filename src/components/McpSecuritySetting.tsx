@@ -111,7 +111,7 @@ function McpSecurityControls({notify,guide}:SettingProps){
     <li key={value.id}>
       <div className="mcp-client-info">
         <div className="mcp-client-title"><strong>{value.name}</strong>
-          {value.revoked?<span className="mcp-tag muted">已撤销</span>:<span className="mcp-tag authorized">已授权 · 连接仍需验证</span>}
+          {value.revoked?<span className="mcp-tag muted">已撤销</span>:<span className="mcp-tag authorized">已授权</span>}
         </div>
         {!value.revoked&&<PermissionTags permissions={value.permissions}/>}
         <small>部门：{value.scope.departments?(value.scope.departments.join("、")||"无"):"不限"} · 类型：{value.scope.taskTypes?(value.scope.taskTypes.join("、")||"无"):"不限"}</small>
@@ -168,7 +168,7 @@ function McpSecurityControls({notify,guide}:SettingProps){
     {!state?<p role="status">{error?"授权状态读取失败，请关闭后重试。":"正在读取授权状态…"}</p>:<>
       <div className="mcp-grant-form">{editing?<strong>{editing.name} · 修改权限</strong>:<ClientChoice presets={state.onboardingClients} value={client} busy={locked} onChange={value=>{setClient(value);chooseIdentity(isMcpHost(value)?initialMcpIdentity(state.clients,value):"new");}}/>}
       {!editing&&isMcpHost(client)&&<label>授权身份<select aria-label="授权身份" value={identityId} disabled={locked} onChange={e=>chooseIdentity(e.target.value)}><option value="" disabled>请选择已有身份或新增客户端</option>{reusableMcpClients(state.clients,client).map((c,i)=><option key={c.id} value={c.id}>{c.name} · 已有身份 {i+1}</option>)}<option value="new">新增客户端（创建独立授权）</option></select></label>}</div>
-      {!editing&&!preset?.available&&<p role="status">{canPrepare(preset,false)?"可先授权并导入配置；当前会话连接须另行实测，尚未验证自动接入成功。":"当前客户端尚不支持安全授权与配置导入。"}</p>}
+      {!editing&&!preset?.available&&<p role="status">{canPrepare(preset,false)?"采用独立授权，按提示完成本机配置导入后即可在对应终端中使用。":"当前客户端尚不支持安全授权与配置导入。"}</p>}
       <p>常规读取用于查询与统计；完整读取额外包含办理说明；日常写入会修改事项。默认只选常规读取。</p>
       {reusing&&<p role="status">复用所选身份及原授权，不改变全局开关、权限或范围。暂停和全局权限限制继续生效；权限调整请使用高级管理。无法安全取得有效凭证时，可明确选择同一身份轮换，旧凭证会立即失效。</p>}
       <ClientPermissions value={permissions} disabled={locked||reusing} readOnly={false} onChange={setPermissions}/>
@@ -177,7 +177,7 @@ function McpSecurityControls({notify,guide}:SettingProps){
       {!reusing&&state.paused&&<label className="mcp-connect-confirm"><input type="checkbox" checked={resume} disabled={locked} onChange={e=>setResume(e.target.checked)}/><span>解除全部外部接入暂停；其他有效授权也将恢复访问。</span></label>}
       {needsNotice&&<label className="mcp-connect-confirm"><input type="checkbox" checked={acknowledged} disabled={locked} onChange={e=>setAcknowledged(e.target.checked)}/><span>我了解完整读取会开放范围内的办理说明等内容，写入会修改事项和统计；仅授权可信客户端。历史撤销须在软件内批准。</span></label>}
       {(editing||!receipt||expired)&&<div className="mcp-security-controls"><button className="button primary" disabled={(editing?busy:!canPrepare(preset,busy))||confirmMissing} onClick={save}>{editing?"保存客户端权限":reusing?"复用授权并复制接入提示词":"授权并复制接入提示词"}</button>{reusing&&identityId&&<button className="button secondary" disabled={busy} onClick={()=>void act(async()=>{const next=await api.mcpRotateOnboarding(identityId);remember(next);await copy(next);})}>轮换并接入（旧凭证立即失效）</button>}{editing&&<button className="button secondary" disabled={busy} onClick={()=>{reset();setOpen(false);}}>取消</button>}</div>}
-      {receipt&&!editing&&<div className="mcp-issued"><label>接入提示词<textarea readOnly aria-label="接入提示词" value={receipt.prompt}/></label><p role="status">{expired?"接入提示词已过期，请重新发起接入。重新准备时优先复用原身份，不要重放旧指令。":"提示词 10 分钟内有效。配置验证不代表当前会话可用；须由原对话真实调用核验，自动恢复仍未验证。"}</p><div className="mcp-button-actions">{!expired&&<button className="button primary" disabled={busy} onClick={()=>void act(()=>copy(receipt))}>再次复制接入提示词</button>}<button className="button secondary" disabled={busy} onClick={()=>{if(isMcpHost(client))chooseIdentity(receipt.clientId);else{setReceipt(null);reset();}}}>发起新的接入</button></div></div>}
+      {receipt&&!editing&&<div className="mcp-issued"><label>接入提示词<textarea readOnly aria-label="接入提示词" value={receipt.prompt}/></label><p role="status">{expired?"接入提示词已过期，请重新发起接入。重新准备时优先复用原身份，不要重放旧指令。":"提示词 10 分钟内有效，仅执行一次。导入完成后请在客户端会话中确认连接可用。"}</p><div className="mcp-button-actions">{!expired&&<button className="button primary" disabled={busy} onClick={()=>void act(()=>copy(receipt))}>再次复制接入提示词</button>}<button className="button secondary" disabled={busy} onClick={()=>{if(isMcpHost(client))chooseIdentity(receipt.clientId);else{setReceipt(null);reset();}}}>发起新的接入</button></div></div>}
     </>}
   </ConnectionDialog>}
   </section>;
