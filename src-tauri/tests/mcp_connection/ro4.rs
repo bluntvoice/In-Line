@@ -1,8 +1,9 @@
 //! RO4-05: compare actual v16 backups, never a user's database or backup folder.
 use super::*;
+use flate2::read::GzDecoder;
 use in_line_lib::models::WorkEventInput;
 use rusqlite::{Connection as Sqlite, OpenFlags};
-use std::{fs, os::windows::io::AsRawHandle, path::Path, time::Instant};
+use std::{fs, io, os::windows::io::AsRawHandle, path::Path, time::Instant};
 use windows_sys::Win32::Storage::FileSystem::{
     FileStandardInfo, GetFileInformationByHandleEx, FILE_STANDARD_INFO,
 };
@@ -40,7 +41,21 @@ fn snapshot(f: &Fixture, label: &str, tasks: i64, updates: usize) -> PathBuf {
     let elapsed = start.elapsed().as_millis();
     let path = PathBuf::from(backup.path);
     assert_eq!(path.parent(), Some(dir.as_path()));
-    let db = Sqlite::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    assert!(path
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .ends_with(".db.gz"));
+    let unpacked = f.root.join(format!(
+        "ro4-unpacked-{}.db",
+        platform::random_secret().unwrap()
+    ));
+    let unpacked_bytes = {
+        let mut decoder = GzDecoder::new(fs::File::open(&path).unwrap());
+        let mut out = fs::File::create(&unpacked).unwrap();
+        io::copy(&mut decoder, &mut out).unwrap()
+    };
+    let db = Sqlite::open_with_flags(&unpacked, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     assert_eq!(
         db.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))
             .unwrap(),
@@ -48,6 +63,7 @@ fn snapshot(f: &Fixture, label: &str, tasks: i64, updates: usize) -> PathBuf {
     );
     assert_eq!(number(&db, "SELECT max(version) FROM schema_meta"), 16);
     assert_eq!(number(&db, "SELECT count(*) FROM tasks"), tasks);
+    assert_eq!(events(&db), 0);
     assert_eq!(
         events(&db),
         number(&db, "SELECT total_events FROM mcp_change_index")
@@ -55,7 +71,10 @@ fn snapshot(f: &Fixture, label: &str, tasks: i64, updates: usize) -> PathBuf {
     let page = number(&db, "PRAGMA page_size");
     let pages = number(&db, "PRAGMA page_count");
     let free = number(&db, "PRAGMA freelist_count");
-    assert_eq!(page * pages, backup.size as i64);
+    assert_eq!(page * pages, unpacked_bytes as i64);
+    if tasks > 0 {
+        assert!(backup.size < unpacked_bytes);
+    }
     let mut objects = db
         .prepare(
             "SELECT coalesce(s.tbl_name,d.name), d.name, sum(d.pgsize), sum(d.unused)
@@ -88,7 +107,7 @@ fn snapshot(f: &Fixture, label: &str, tasks: i64, updates: usize) -> PathBuf {
     for item in fs::read_dir(dir).unwrap() {
         let item = item.unwrap();
         assert!(item.file_type().unwrap().is_file());
-        assert_eq!(item.path().extension().unwrap(), "db");
+        assert!(item.file_name().to_string_lossy().ends_with(".db.gz"));
         total += item.metadata().unwrap().len();
         disk += allocated(&item.path());
         files += 1;
@@ -100,10 +119,14 @@ fn snapshot(f: &Fixture, label: &str, tasks: i64, updates: usize) -> PathBuf {
         "generation":number(&db,"SELECT data_generation FROM mcp_data_basis"),
         "work":number(&db,"SELECT count(*) FROM task_work_events"),
         "logs":number(&db,"SELECT count(*) FROM task_logs"),
-        "pageSize":page,"pages":pages,"free":free,"bytes":backup.size,
+        "pageSize":page,"pages":pages,"free":free,"bytes":backup.size,"unpackedBytes":unpacked_bytes,
         "allocated":allocated(&path),"directoryFiles":files,"directoryBytes":total,
         "directoryAllocated":disk,"backupMs":elapsed,"quickCheck":"ok"}),
     );
+    drop(rows);
+    drop(objects);
+    drop(db);
+    let _ = fs::remove_file(&unpacked);
     path
 }
 
@@ -193,7 +216,11 @@ async fn ro4_backup_growth_controls() {
         "activities":filled,"events":baseline}),
     );
     assert!((6100..6110).contains(&baseline));
-    let source = snapshot(&f, f.case, 500, filled);
+    snapshot(&f, f.case, 500, filled);
+    let source = f.root.join("ro4-live-seed.db");
+    observer
+        .execute("VACUUM INTO ?1", [source.to_string_lossy().as_ref()])
+        .unwrap();
     let long = short.repeat(150);
     let mut deltas = Vec::new();
     for (label, count, note) in [
